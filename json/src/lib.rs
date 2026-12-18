@@ -57,6 +57,17 @@ impl Object {
         None
     }
 
+    /// The value of `key`, to change in place. Zig's `ObjectMap.getPtr`; the agent puts a cut tool result back
+    /// with it, as Zig's `put` did.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        for (k, v) in self.entries.iter_mut() {
+            if k.as_str() == key {
+                return Some(v);
+            }
+        }
+        None
+    }
+
     /// The members, in document order: Zig's `keys()` and `values()` side by side.
     pub fn entries(&self) -> &[(String, Value)] {
         &self.entries
@@ -108,6 +119,14 @@ impl Value {
     pub fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Object(o) => o.get(key),
+            _ => None,
+        }
+    }
+
+    /// A member of an object, to change in place. `None` as for `get`.
+    pub fn get_mut(&mut self, key: &str) -> Option<&mut Value> {
+        match self {
+            Value::Object(o) => o.get_mut(key),
             _ => None,
         }
     }
