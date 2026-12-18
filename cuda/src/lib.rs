@@ -861,7 +861,7 @@ pub struct Pipeline {
     id: Handle,
     /// The buffer indices its function may write, a bit each.
     pub writes: u32,
-    pub max_threads: u32,
+    max_threads: u32,
 }
 
 impl Pipeline {

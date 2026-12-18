@@ -31,7 +31,13 @@ All builds and tests run on a Linux box with an NVIDIA GPU, never on the laptop.
 bazel build //...
 bazel test //quants:quants_test
 bazel test //tokenizer:tokenizer_test --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf
+bazel test //kernels:kernels_test --test_env=MOTE_KERNELS=$PWD/kernels --nocache_test_results
 ```
+
+`kernels_test` needs the GPU. It is tagged `local`, so it runs outside Bazel's sandbox. Add
+`--test_env=CUDA_PATH=<toolkit>` if `cuda_fp16.h` is not in `/usr/local/cuda/include`, `/opt/cuda/include`,
+`/usr/include` or `/usr/lib/cuda/include`. Kernels compile into `$HOME/.cache/moter`. In a Bazel test, `HOME` is
+the test's temporary folder, so each run compiles them again.
 
 ## Module map
 
@@ -47,8 +53,8 @@ parallel without editing the same files.
 | `src/unicode_tables.zig` | 213 | `//tokenizer` | `unicode_tables.rs` | 1 (done) |
 | `std.json` (Zig's library) | - | `//json` | `lib.rs` | 2 |
 | `src/chat.zig` | 557 | `//chat` | `lib.rs` | 2 |
-| `src/cuda.zig`, `src/gpu.zig` | 554 | `//cuda` | `lib.rs` | 3 |
-| `src/kernels.zig` | 513 | `//kernels` | `lib.rs` | 3 |
+| `src/cuda.zig`, `src/gpu.zig` | 554 | `//cuda` | `lib.rs` | 3 (written) |
+| `src/kernels.zig` (CUDA part), `kernels/cuda`, `kernels/blocks`, `kernels/tables`, `kernels/quant_types.h` | 513 | `//kernels` | `lib.rs`, the sources unchanged | 3 (written) |
 | `src/model.zig`, `src/sample.zig` | 1,793 | `//model` | `lib.rs`, `sample.rs` | 4 |
 | `src/state.zig` | 255 | `//state` | `lib.rs` | 4 |
 | `src/http.zig` | 178 | `//http` | `lib.rs` | 5 |
@@ -77,14 +83,14 @@ place that uses it:
 
 | Crate | Depends on | Holds |
 |---|---|---|
-| `//sys` | std | The only `unsafe extern "C"` imports: `mmap`/`munmap` now; later `dlopen`/`dlsym`, `fork`/`execve`/`pipe`/`dup2`/`waitpid`/`poll`/`_exit`, `tcgetattr`/`tcsetattr`/`ioctl`. Safe wrappers only. |
+| `//sys` | std | The only `unsafe extern "C"` imports: `mmap`/`munmap`, `dlopen`/`dlsym` (`sys::Library`); later `fork`/`execve`/`pipe`/`dup2`/`waitpid`/`poll`/`_exit`, `tcgetattr`/`tcsetattr`/`ioctl`. Safe wrappers only. |
 | `//quants` | std | `GgmlType`, block geometry, the CPU reference dequant, the IQ tables. |
 | `//gguf` | quants, sys | The mapped GGUF reader. |
 | `//tokenizer` | gguf | The Qwen4 BPE tokenizer and its Unicode classes. |
 | `//json` | std | A JSON value type with mote's needs: object keys in their order, integers that don't fit `i64` kept as text. |
 | `//chat` | tokenizer, json | The Qwen4 chat renderer and the reply parser. |
-| `//cuda` | sys | The CUDA driver API and NVRTC through `dlopen`, behind the surface that `gpu.zig` gives. |
-| `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes. |
+| `//cuda` | sys | The CUDA driver API and NVRTC through `dlopen`, behind the surface that `gpu.zig` gives. `cuda::Launch` is here, so that `Commands::launch` can take it. |
+| `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes. The package also holds mote's CUDA kernel sources (`:sources`). |
 | `//model` | gguf, quants, cuda, kernels | The Qwen4 trunk, the forward as data, CPU sampling. |
 | `//state` | model | Conversation slots and the prefix cache. |
 | `//http` | sys, std | Blocking HTTP/1.1 with server-sent events. |
@@ -99,13 +105,16 @@ place that uses it:
 | Zig feature | Where | Workaround |
 |---|---|---|
 | `@embedFile` | `tests/quants.zig` | A genrule writes the fixtures as Rattle source at build time (`//tests/fixtures:quant_fixtures`). Nothing generated is checked in. |
-| Kernel sources beside the executable | `kernels.zig` | No change: `//kernels` reads `kernels/cuda/*` and `kernels/tables/*.h` at run time, as mote does (`MOTE_KERNELS` overrides the folder). NVRTC compiles them. The CPU needs no kernel table. |
+| Kernel sources beside the executable | `kernels.zig` | No change: `//kernels` reads `kernels/cuda/*`, `kernels/blocks/*.h`, `kernels/tables/*.h` and `kernels/quant_types.h` at run time, as mote does (`MOTE_KERNELS` overrides the folder, else `kernels/` beside the executable). NVRTC compiles them. They are mote's files, unchanged, at mote's paths. `//kernels:sources` lists them, for the binary's package. `rattle_test` takes no `data`, so the test gets the folder by `--test_env=MOTE_KERNELS`. No genrule: the files are read by path, as mote reads them, and NVRTC resolves nothing itself, since `//kernels` inlines every `#include "..."`. |
 | Tables generated into `.zig` | `iq_tables.zig`, `unicode_tables.zig` | Converted line by line into `.rs` constants. |
 | `std.posix.mmap` | `gguf.zig` | `sys::Mapping`, over libc `mmap` (`os::linux` has no `mmap`). |
-| `dlopen`, `dlsym` | `cuda.zig` | Imports in `//sys`. A symbol becomes an `extern "C" fn` pointer by `core::mem::transmute`. If Rattle refuses that, a small C file in `cc_deps` holds the function table. |
+| `dlopen`, `dlsym` | `cuda.zig` | Imports in `//sys` (`sys::Library`). `//cuda` turns each address into an `unsafe extern "C" fn` of the function's type by `core::mem::transmute`, which in an unproved build checks only that the two sizes are equal (`library/core/src/mem/bytes.rt`). A call through such a pointer is a crossing of role `CallOfPointer` (`compiler/backend/abi/ffi/foreign/src/crossing.rt`), which calls C's convention. So no C file is needed. If the box refuses the `transmute`, the fallback is a small C file in `//cuda`'s `cc_deps` that holds the function table and exports one wrapper a function. |
+| `comptime` reflection over a struct's fields | `cuda.zig` `openLibrary` | One `transmute(symbol(..)?)` line a function in `Driver::open` and `Nvrtc::open`. |
+| `std.hash.Wyhash` | `cuda.zig` cache key | FNV-1a with 128 bits over the same inputs (source with macros, arch flag, NVRTC version). The cubins go to `~/.cache/moter`, apart from mote's `~/.cache/mote`, whose names come from the other hash. |
+| Buffers copied by value, freed by `deinit` | `cuda.zig` | `cuda::Buffer` owns its memory and frees it on drop, after it makes its context current. Launches take `&Buffer`. As in mote, a buffer is dropped only after its last launch has finished. |
 | `fork`, `execve`, `waitpid` | `agent.zig` (bash tool), `models.zig` (curl) | Imports in `//sys`. Rattle's std can't start a process. The child runs only `dup2`, `execve` and `_exit`, with `argv` and `envp` built before the `fork`, since another thread may hold the allocator. The child resets `SIGPIPE` and the signal mask before `execve` (FFI README). |
 | Signal handlers (`signal`, `sigaction`) | `agent.zig` (SIGINT), `tui.zig` (SIGWINCH) | `std::signal::Signals`, which reads signals from a descriptor. A Rattle function can't be a signal handler. `Signals::new` has to run before the first thread starts. |
-| Global `var` (no `static mut`) | `tui.zig` (`cooked`), `cuda.zig` (`init_lock`, the driver table) | The value moves into a struct that its user owns, or into a `static` `OnceLock` or `Mutex`. |
+| Global `var` (no `static mut`) | `tui.zig` (`cooked`), `cuda.zig` (`init_lock`, the driver table) | The value moves into a struct that its user owns, or into a `static` `OnceLock` or `Mutex`. `//cuda` keeps its globals in one `Shared` that `Device::init` leaks once, and the device in `static DEVICE: Mutex<Option<Device>>` (`const_eval = True`). |
 | `union(enum)` | `gguf.zig` `Value`, `std.json.Value` | Rust enums. |
 | Non-exhaustive `enum(u32) { .., _ }` | `GgmlType`, `ValueType` | A Rust enum and `from_id(u32) -> Option<..>`. The tensor keeps its raw `type_id`. |
 | `packed struct` and `@bitCast` | tokenizer `Class` | A struct of four `bool`s and `is_none()`. |
@@ -130,8 +139,14 @@ Tests run the real code on real data. No test checks source text, and no test fa
    tokenizer's ids. It needs a real vocabulary: `MOTE_TEST_GGUF` names a pack's first shard.
 3. **Chat (slice 2).** The chat cases of `oracle.json`, through `mote selftest <gguf> tests/fixtures/oracle.json`.
    That command reads the file at run time with `//json`, as mote does.
-4. **CUDA kernels (slice 3).** The GPU halves of `tests/quants.zig` on CUDA: dequant, matvec (1 to 8 rows, pairs),
-   qgemm and the expert gather, against the CPU reference. Also the real-tensor test, through `MOTE_TEST_GGUF`.
+4. **CUDA kernels (`//kernels:kernels_test`, written, manual, needs a GPU).** The GPU dequant test of
+   `tests/quants.zig`: one `#[test]` for each of the 22 types. `kernels/cuda/dequant.cu` dequantizes 4096 weights
+   on the card, and the result must equal `quants::dequantize` to a relative 1e-5. The weights are blocks picked
+   at random from the same `tests/fixtures/*.bin` that `//quants` uses, or random floats for f32, f16 and bf16.
+   mote ran its GPU tests on Metal only: they write weights through a buffer's bytes, which a CUDA `buffer` has no
+   host copy of, and its expert gather test passes 7 arguments to `moeGather`, which takes 8. The port's test
+   uses `host_buffer`, `publish` and `fetch`. Still to port, in the same way: matvec (1 to 8 rows, pairs), the
+   expert gather and the real-tensor test (`MOTE_TEST_GGUF`). mote's qgemm test has no CUDA kernel to run.
 5. **Model (slice 4).** `tests/model.py` and `tests/model.sh` against the mlx-serve oracle, as in mote.
 6. **Server (slice 5).** `tests/api.py` and `tests/api.sh` run unchanged against the Rattle `mote serve`.
 
@@ -140,7 +155,8 @@ Tests run the real code on real data. No test checks source text, and no test fa
 1. **Done:** the Bazel module, `//sys` (mapping), `//quants`, `//gguf`, `//tokenizer`, the fixture crates and their
    tests. Next on a box: the first `bazel build //...` and `bazel test //quants:quants_test`.
 2. `//json` and `//chat`, and `moter selftest` in a first `//moter` binary.
-3. `//cuda` and `//kernels`, with the CUDA kernel tests.
+3. **Written:** `//cuda`, `//kernels`, mote's CUDA kernel sources and the GPU dequant test. Next on a box: the
+   first build, and `bazel test //kernels:kernels_test`.
 4. `//model` and `//state`.
 5. `//http`, `//server`, `//packs`, and `mote serve` under `tests/api.py`.
 6. `//agent` with its TUI, and the rest of `//moter` (`models`, `dump`, `weights`, `logits`, `drafts`).
@@ -163,3 +179,34 @@ The slice-1 code depends on these points. The first box build answers them.
 | Does `Value<'static>` coerce to `Value<'a>` (covariance) in `Stored::view`? | gguf |
 | Does `OsString::to_str` exist? | `gguf::find_ple` |
 | Do genrules have `python3`, `od` and `awk` on the box's `PATH` under `--incompatible_strict_action_env`? | `tests/fixtures/BUILD.bazel` |
+
+### Slice 3 (`//cuda`, `//kernels`)
+
+| Question | Where |
+|---|---|
+| Does `transmute` from `*mut c_void` to an `unsafe extern "C" fn(..)` compile and run in an unproved crate, with `To` inferred from a struct field? Both are one word. | `cuda/src/lib.rs` `Driver::open`, `Nvrtc::open` |
+| Does a call through an `unsafe extern "C" fn` field, `(self.driver.cu_init)(0)`, go through C's convention when the address came from C? `crossing.rt` says that `CallOfPointer` does. | `cuda/src/lib.rs`, every driver call |
+| Does the adapter handle `cuLaunchKernel`'s 11 arguments, 5 of them on the stack? The largest test, `tests/ffi/large_values`, has 8. | `cuda/src/lib.rs` `Commands::dispatch` |
+| Are `dlopen` and `dlsym` found with `cc_deps = []`? They are in glibc's `libc.so.6` from 2.34 on. On an older glibc, `//sys` needs `-ldl`. | `sys/src/lib.rs` |
+| Is the image dynamically linked, so that `dlopen` of `libcuda.so.1` works? `bazel/foreign.bzl` links it with `rust_binary`, which is dynamic on `x86_64-unknown-linux-gnu`. | `cuda/src/lib.rs` `Driver::open` |
+| Are 2 MiB of foreign stack enough for NVRTC and the driver, and does `foreign_stack` reach the harness through `rattle_test`? `//moter` will need the same setting. | `kernels/BUILD.bazel` |
+| Does Bazel pass `--test_env` through `bazel/run_tests.sh` to the harness, and does the `local` tag reach the test action? | `kernels/BUILD.bazel` |
+| Do `unsafe impl Send` and `unsafe impl Sync` work on a `.rs` struct that holds raw pointers and fn pointers? | `cuda/src/lib.rs` `Handle`, `Shared`, `Buffer` |
+| Does `static DEVICE: Mutex<Option<Device>> = Mutex::new(None)` build with `const_eval = True`? (`tests/library/values/const_calls.rs` does the same with other types.) | `cuda/src/lib.rs` |
+| Does `Box::leak` coerce to `&'static Shared`? | `cuda/src/lib.rs` `Device::init` |
+| Do `u128` arithmetic (`wrapping_mul`) and `format!("{:016x}")` work? | `cuda/src/lib.rs` `Fnv128`, `Device::library` |
+| Does a `&mut c_int` argument coerce to the `*mut c_int` parameter of an `extern "C" fn` pointer? | `cuda/src/lib.rs`, every out-parameter |
+| Does `String::from_utf8_lossy(..).to_string()` work on Rattle's `CowStr`? | `cuda/src/lib.rs` `Driver::fail`, `compile_program` |
+| Does `HashMap<String, Pipeline>::get(&String)` work in the dialect's maps? | `kernels/src/lib.rs` `Kernels::get`, `source` |
+| Does `self as i64` work on `Act`, which has explicit discriminants and no `repr`? (The same question as `GgmlType::id`.) | `kernels/src/lib.rs` `Act::id` |
+| Does `&quant_fixtures::Q4_0` coerce from `&[u8; N]` to `&'static [u8]` in a `match` arm? | `kernels/src/tests.rs` `fixture` |
+| Does `libcuda.so` of the CUDA 13.2 driver still export `cuEventElapsedTime`, `cuDeviceTotalMem_v2` and the other names of mote's table? mote uses the same names. | `cuda/src/lib.rs` `Driver::open` |
+
+## Latent defects found in mote
+
+- With a GPU of compute capability below 8 (Turing), `matrix_units` is false, and mote's `model.zig` takes the
+  short-chunk `qgemm` path, which loads `kernels/cuda/qgemm.cu`. That file does not exist, so the forward fails.
+  `//kernels` has no `qgemm`, and `//model` (slice 4) must not take that path on CUDA. the test box (sm_120) is not
+  affected.
+- `tests/quants.zig` can't run on CUDA (see the test plan, item 4).
+
