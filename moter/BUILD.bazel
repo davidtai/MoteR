@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_binary")
+
+# The `moter` binary (mote's src/main.zig). //sys's libc imports reach it through //gguf, so it names `cc_deps`.
+#   bazel run //moter -- selftest /path/to/pack-00001-of-0000N.gguf $PWD/tests/fixtures/oracle.json
+rattle_binary(
+    name = "moter",
+    cc_deps = [],
+    proved = False,
+    deps = [
+        "//chat",
+        "//gguf",
+        "//json",
+        "//tokenizer",
+        "@rattle//library/std",
+    ],
+)
