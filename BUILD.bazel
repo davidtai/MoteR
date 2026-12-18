@@ -1,2 +1,3 @@
-# Each area of mote is a crate in its own package: //sys, //quants, //gguf, //tokenizer, and the ones that PLAN.md
-# lists for later slices. tests/fixtures holds the test data and the crates that are generated from it.
+# Each area of mote is a crate in its own package: //sys, //quants, //gguf, //tokenizer, //json, //chat, the //moter
+# binary, and the ones that PLAN.md lists for later slices. tests/fixtures holds the test data and the crates that are
+# generated from it.

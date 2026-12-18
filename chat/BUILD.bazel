@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The Qwen4 chat renderer and the reply parser (mote's src/chat.zig).
+rattle_library(
+    name = "chat",
+    proved = False,
+    test_deps = ["//gguf"],
+    deps = [
+        "//json",
+        "//tokenizer",
+        "@rattle//library/std",
+    ],
+)
+
+# The parser's tests on a real vocabulary need a pack:
+#   bazel test //chat:chat_test --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf
+# The renderer's test is `moter selftest` (PLAN.md). The harness is a binary above //sys's imports, so it names
+# `cc_deps` too.
+rattle_test(
+    name = "chat_test",
+    size = "medium",
+    args = ["600"],  # seconds a test may take: each loads the vocabulary
+    cc_deps = [],
+    crate = ":chat",
+    proved = False,
+    tags = ["manual"],
+)

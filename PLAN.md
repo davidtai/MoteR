@@ -32,6 +32,9 @@ bazel build //...
 bazel test //quants:quants_test
 bazel test //tokenizer:tokenizer_test --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf
 bazel test //kernels:kernels_test --test_env=MOTE_KERNELS=$PWD/kernels --nocache_test_results
+bazel test //json:json_test
+bazel test //chat:chat_test --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf
+bazel run //moter -- selftest /path/to/pack-00001-of-0000N.gguf $PWD/tests/fixtures/oracle.json
 ```
 
 `kernels_test` needs the GPU. It is tagged `local`, so it runs outside Bazel's sandbox. Add
@@ -51,8 +54,8 @@ parallel without editing the same files.
 | `src/gguf.zig` | 370 | `//gguf` | `lib.rs` | 1 (done) |
 | `src/tokenizer.zig` | 283 | `//tokenizer` | `lib.rs` | 1 (done) |
 | `src/unicode_tables.zig` | 213 | `//tokenizer` | `unicode_tables.rs` | 1 (done) |
-| `std.json` (Zig's library) | - | `//json` | `lib.rs` | 2 |
-| `src/chat.zig` | 557 | `//chat` | `lib.rs` | 2 |
+| `std.json` (Zig's library), `http.jsonString` | - | `//json` | `lib.rs` | 2 (written) |
+| `src/chat.zig` | 557 | `//chat` | `lib.rs` | 2 (written) |
 | `src/cuda.zig`, `src/gpu.zig` | 554 | `//cuda` | `lib.rs` | 3 (written) |
 | `src/kernels.zig` (CUDA part), `kernels/cuda`, `kernels/blocks`, `kernels/tables`, `kernels/quant_types.h` | 513 | `//kernels` | `lib.rs`, the sources unchanged | 3 (written) |
 | `src/model.zig`, `src/sample.zig` | 1,793 | `//model` | `lib.rs`, `sample.rs` | 4 |
@@ -61,7 +64,7 @@ parallel without editing the same files.
 | `src/api.zig`, `src/vision_none.zig` | 450 | `//server` | `lib.rs`, `vision.rs` | 5 |
 | `src/models.zig` | 345 | `//packs` | `lib.rs` | 5 |
 | `src/agent.zig`, `src/tui.zig` | 885 | `//agent` | `lib.rs`, `tui.rs` | 6 |
-| `src/main.zig` | 340 | `//moter` | `main.rs` | 6 |
+| `src/main.zig` | 340 | `//moter` | `main.rs`, `selftest.rs` | 2 (argument parsing, `selftest`), 6 (the rest) |
 | `src/os.zig` | 216 | (split) | see below | each slice |
 | `src/metal.zig`, `src/vision.zig`, `kernels/*.metal` | - | none | out of scope | - |
 | libc imports of every file | - | `//sys` | `lib.rs` | each slice |
@@ -87,7 +90,7 @@ place that uses it:
 | `//quants` | std | `GgmlType`, block geometry, the CPU reference dequant, the IQ tables. |
 | `//gguf` | quants, sys | The mapped GGUF reader. |
 | `//tokenizer` | gguf | The Qwen4 BPE tokenizer and its Unicode classes. |
-| `//json` | std | A JSON value type with mote's needs: object keys in their order, integers that don't fit `i64` kept as text. |
+| `//json` | std | Zig's std.json reader as mote used it (keys in document order, every number kept as its text), `validate`, Python's `json.dumps` (`py_dumps`, mote's `chat.pyDumps`), and `write_string` (mote's `http.jsonString`, which `//http`, `//server` and `//agent` take from here). |
 | `//chat` | tokenizer, json | The Qwen4 chat renderer and the reply parser. |
 | `//cuda` | sys | The CUDA driver API and NVRTC through `dlopen`, behind the surface that `gpu.zig` gives. `cuda::Launch` is here, so that `Commands::launch` can take it. |
 | `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes. The package also holds mote's CUDA kernel sources (`:sources`). |
@@ -97,7 +100,7 @@ place that uses it:
 | `//server` | http, chat, json, model, state, tokenizer | The OpenAI-compatible endpoints. |
 | `//packs` | gguf, model, sys | The pack search and download. |
 | `//agent` | chat, json, http, server, sys | The terminal coding agent and its TUI. |
-| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []` and `proved = False`. |
+| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []` and `proved = False`. Now: chat, gguf, json, tokenizer. |
 | `//tests/fixtures` | - | Test data, and the crates that genrules write from it. |
 
 ## Zig features with no Rattle equivalent
@@ -123,9 +126,24 @@ place that uses it:
 | Arena allocators | everywhere | Owned `Vec` and `String`. |
 | Slices into the maps inside `gguf.File` | gguf | The `File` keeps byte ranges, and its getters give views that borrow it (`Value<'_>`, `Array<'_>`, `File::data`). A struct can't borrow from itself, so `//model` copies the small arrays it keeps (`ple.*`) into `Vec`s. |
 | `comptime`, `inline for` over types | quants test, kernels | Plain loops and one `#[test]` for each type. Kernel macros were run-time strings already. |
-| `std.json` with `number_string` and ordered objects | chat, api, agent | `//json`, written for the port. `chat.pyDumps` and `pyFloat` need the exact text of Python's `json.dumps`, so the crate keeps numbers as their text. |
+| `std.json` with `number_string` and ordered objects | chat, api, agent | `//json`, written for the port. `chat.pyDumps` and `pyFloat` need the exact text of Python's `json.dumps`, so the crate keeps numbers as their text, and `json::number` sorts a number as Zig did (an `i64`, a finite `f64`, or text). `py_float` starts from `{:e}`, as Zig's started from `{e}`. |
+| An arena freed at once | json | A `Value` drops its children with a loop (`impl Drop for Value`), so a deeply nested request can't overflow the stack when it is freed. |
+| `@errorName` | selftest | `chat::Error::name` gives Zig's names. Other errors from `main` print as `error: {:?}`, which for an `io::Error` is not Zig's name. |
 | `poll` on sockets and pipes | http, agent | Imports in `//sys`. |
 | termios | tui | Imports in `//sys`. The cooked mode lives in the TUI's own struct. |
+
+## Where the port's behaviour differs from mote
+
+Output bytes are meant to match mote's. These differences are on purpose:
+
+- **`//json`:** a repeated key is found when its object closes, and not when the key comes. The document is refused
+  either way. A `Value`'s text is a `String`, since the reader accepts only UTF-8; the parser's output (`Call`,
+  `reasoning`, `content`) stays bytes, as in Zig.
+- **`//chat`:** a message's content is collected and then tokenized, where Zig tokenized each part as it went. The
+  ids are the same. After an error, the ids that `out` holds can differ, and every caller drops them. The image
+  values that the renderer collects are copies.
+- **`//moter`:** the usage text says "this machine" for "this Mac" and has no `tower` command. An argument that
+  isn't UTF-8 aborts. mote's `os.out` silently dropped a line longer than 4,096 bytes; `moter` writes it.
 
 ## Test plan
 
@@ -137,8 +155,16 @@ Tests run the real code on real data. No test checks source text, and no test fa
 2. **Tokenizer (`//tokenizer:tokenizer_test`, done, manual).** The texts half of `moter selftest`: the 23 texts of
    `tests/fixtures/oracle.json`, each encoded with control tokens ignored and recognized, against the release
    tokenizer's ids. It needs a real vocabulary: `MOTE_TEST_GGUF` names a pack's first shard.
-3. **Chat (slice 2).** The chat cases of `oracle.json`, through `mote selftest <gguf> tests/fixtures/oracle.json`.
-   That command reads the file at run time with `//json`, as mote does.
+3. **Chat (slice 2, written).** The chat cases and the texts of `oracle.json`, through
+   `bazel run //moter -- selftest <gguf> $PWD/tests/fixtures/oracle.json`, which reads the file at run time with
+   `//json`, as mote does. It prints `selftest: 23 texts, 31 chat cases, 0 failed` and exits with 0 when all match.
+   mote has no unit tests of chat.zig or std.json; the port adds two crates of tests, since `//json` is new code:
+   - `//json:json_test`: the grammar of Zig's `std.json.validate` (what it accepts and refuses), repeated keys,
+     escapes, key order, 200,000 levels of nesting (parsed and dropped), `py_dumps` on json.dumps output from
+     `oracle.json`, Python's float repr at the edges of its notations, and `write_string`.
+   - `//chat:chat_test` (manual, needs `MOTE_TEST_GGUF`): the call parser typed by a tool schema, `py_strip`,
+     `utf8_ready`, and the streaming parser on a real vocabulary (reasoning, content, one call, a dropped unclosed
+     call, a stop sequence split across tokens).
 4. **CUDA kernels (`//kernels:kernels_test`, written, manual, needs a GPU).** The GPU dequant test of
    `tests/quants.zig`: one `#[test]` for each of the 22 types. `kernels/cuda/dequant.cu` dequantizes 4096 weights
    on the card, and the result must equal `quants::dequantize` to a relative 1e-5. The weights are blocks picked
@@ -154,12 +180,16 @@ Tests run the real code on real data. No test checks source text, and no test fa
 
 1. **Done:** the Bazel module, `//sys` (mapping), `//quants`, `//gguf`, `//tokenizer`, the fixture crates and their
    tests. Next on a box: the first `bazel build //...` and `bazel test //quants:quants_test`.
-2. `//json` and `//chat`, and `moter selftest` in a first `//moter` binary.
+2. **Written, not built:** `//json` and `//chat`, and `moter selftest` in a first `//moter` binary, with
+   `//json:json_test` and `//chat:chat_test`. Next on a box: `bazel test //json:json_test`, then the selftest and
+   `//chat:chat_test` against a pack.
 3. **Written:** `//cuda`, `//kernels`, mote's CUDA kernel sources and the GPU dequant test. Next on a box: the
    first build, and `bazel test //kernels:kernels_test`.
 4. `//model` and `//state`.
 5. `//http`, `//server`, `//packs`, and `mote serve` under `tests/api.py`.
-6. `//agent` with its TUI, and the rest of `//moter` (`models`, `dump`, `weights`, `logits`, `drafts`).
+6. `//agent` with its TUI, and the rest of `//moter` (`models`, `dump`, `weights`, `logits`, `drafts`), at the places
+   that `moter/src/main.rs` marks. `serve` is a stub there that exits with 2. mote's `tower` command runs the macOS
+   vision tower, so the port has none.
 7. Proofs: rename the files to `.rt`, start with `//quants` and `//tokenizer`, and remove `proved = False` one
    crate at a time.
 
@@ -167,7 +197,7 @@ Slices 2 and 3 do not overlap and can run in parallel. Slice 4 needs 3.
 
 ## Open questions about Rattle
 
-The slice-1 code depends on these points. The first box build answers them.
+The code depends on these points. The first box build answers them.
 
 | Question | Where |
 |---|---|
@@ -179,6 +209,19 @@ The slice-1 code depends on these points. The first box build answers them.
 | Does `Value<'static>` coerce to `Value<'a>` (covariance) in `Stored::view`? | gguf |
 | Does `OsString::to_str` exist? | `gguf::find_ple` |
 | Do genrules have `python3`, `od` and `awk` on the box's `PATH` under `--incompatible_strict_action_env`? | `tests/fixtures/BUILD.bazel` |
+| Does a hand-written `impl Drop` on an enum that also derives `Clone` and `Debug` work in the dialect, with `pop` moving the children out in `drop`? | `json/src/lib.rs:135` |
+| Does `format!("{:e}", x)` on an `f64` give Rust's shortest digits (`1.5e0`, `1e-7`, `1e22`)? Read from `library/std/src/fmt/float.rt`, not run. | `json/src/lib.rs:727` |
+| Does `str::parse::<f64>` read `1E5`, `1e+22` and `-0.0`, and give infinity (or an error) for `1e400`? Either keeps `py_dumps` right. | `json/src/lib.rs:168` |
+| Does `Vec<&str>::sort` work under the dialect's loose `Ord`? | `json/src/lib.rs:275` |
+| Do match guards (`Some(c) if c == b`) and range patterns on `u8` and `u32` compile? | `json/src/lib.rs:457`, `:484`, `:603`; `chat/src/lib.rs:741` |
+| Do `&b".."` literals coerce to `&[u8]` in typed arrays (`[&[u8]; 12]`) and in calls (`extend_from_slice(b"..")`)? The library's own tests do the second. | `json/src/tests.rs:118`, `:212`; throughout |
+| Is `std::str::from_utf8` (core's `str::from_utf8`) reachable at that path? | `json/src/lib.rs:811`, `chat/src/lib.rs:730` |
+| Does the borrow checker split fields as Rust's does: `self.stopped` and `self.content` written while `text` borrows `self.held`? | `chat/src/lib.rs:468` |
+| Does `&mut *self.out` reborrow a `&'a mut` field through `&mut self`, and does `if let Some(list) = &mut self.images` push through the `&mut &mut Vec`? | `chat/src/lib.rs:80`, `:183` |
+| Does `concat!` give a `&str` literal in a `.rs` file? | `chat/src/lib.rs:270`, `moter/src/main.rs` `USAGE` |
+| Does `std::env::args()` iterate as Rust's does? `Args::next` panics on an argument that isn't UTF-8, where Zig took any bytes. | `moter/src/main.rs:29` |
+| Can `moter` write raw bytes with `std::io::stdout().write_all`, interleaved with `eprintln!`? Token text need not be UTF-8. | `moter/src/main.rs:112` |
+| Does a `Renderer` that holds `&mut ids` release it after its last use (NLL), so that `same_ids(&ids, ..)` compiles? | `moter/src/selftest.rs:91` |
 
 ### Slice 3 (`//cuda`, `//kernels`)
 
