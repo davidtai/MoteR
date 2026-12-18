@@ -35,7 +35,7 @@ rattle_library(
 
 # The `texts` of oracle.json (tests/gen_oracle.py in mote): each text and the ids that the release's own tokenizer
 # gives it, without and with control tokens recognized. The chat `cases` are replayed at run time by
-# `mote selftest`, which reads oracle.json with the json crate.
+# `moter selftest`, which reads oracle.json with the json crate.
 genrule(
     name = "oracle_texts_rs",
     srcs = ["oracle.json"],

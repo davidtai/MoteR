@@ -1,4 +1,6 @@
-# Plan: mote in Rattle
+# MoteR: mote in Rattle
+
+MoteR is the Rattle port of mote. Its binary is `moter`. "mote" in this repository means the original Zig engine.
 
 > **Status: nothing has been compiled yet.** Every file in this repository was written on a laptop, against Rattle's
 > documents and examples. No Bazel, Rattle, Zig or test run has checked it. The first box run will find errors.
@@ -53,7 +55,7 @@ parallel without editing the same files.
 | `src/api.zig`, `src/vision_none.zig` | 450 | `//server` | `lib.rs`, `vision.rs` | 5 |
 | `src/models.zig` | 345 | `//packs` | `lib.rs` | 5 |
 | `src/agent.zig`, `src/tui.zig` | 885 | `//agent` | `lib.rs`, `tui.rs` | 6 |
-| `src/main.zig` | 340 | `//mote` | `main.rs` | 6 |
+| `src/main.zig` | 340 | `//moter` | `main.rs` | 6 |
 | `src/os.zig` | 216 | (split) | see below | each slice |
 | `src/metal.zig`, `src/vision.zig`, `kernels/*.metal` | - | none | out of scope | - |
 | libc imports of every file | - | `//sys` | `lib.rs` | each slice |
@@ -89,7 +91,7 @@ place that uses it:
 | `//server` | http, chat, json, model, state, tokenizer | The OpenAI-compatible endpoints. |
 | `//packs` | gguf, model, sys | The pack search and download. |
 | `//agent` | chat, json, http, server, sys | The terminal coding agent and its TUI. |
-| `//mote` | all of them | The `mote` binary: `rattle_binary` with `cc_deps = []` and `proved = False`. |
+| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []` and `proved = False`. |
 | `//tests/fixtures` | - | Test data, and the crates that genrules write from it. |
 
 ## Zig features with no Rattle equivalent
@@ -123,7 +125,7 @@ Tests run the real code on real data. No test checks source text, and no test fa
 1. **Quants (`//quants:quants_test`, done).** The CPU half of `tests/quants.zig`: one `#[test]` for each of the 19
    quantized types. Each dequantizes the blocks of `tests/fixtures/<type>.bin` and compares the result with
    ggml's own f32 output in the same file, to a relative 1e-5.
-2. **Tokenizer (`//tokenizer:tokenizer_test`, done, manual).** The texts half of `mote selftest`: the 23 texts of
+2. **Tokenizer (`//tokenizer:tokenizer_test`, done, manual).** The texts half of `moter selftest`: the 23 texts of
    `tests/fixtures/oracle.json`, each encoded with control tokens ignored and recognized, against the release
    tokenizer's ids. It needs a real vocabulary: `MOTE_TEST_GGUF` names a pack's first shard.
 3. **Chat (slice 2).** The chat cases of `oracle.json`, through `mote selftest <gguf> tests/fixtures/oracle.json`.
@@ -137,11 +139,11 @@ Tests run the real code on real data. No test checks source text, and no test fa
 
 1. **Done:** the Bazel module, `//sys` (mapping), `//quants`, `//gguf`, `//tokenizer`, the fixture crates and their
    tests. Next on a box: the first `bazel build //...` and `bazel test //quants:quants_test`.
-2. `//json` and `//chat`, and `mote selftest` in a first `//mote` binary.
+2. `//json` and `//chat`, and `moter selftest` in a first `//moter` binary.
 3. `//cuda` and `//kernels`, with the CUDA kernel tests.
 4. `//model` and `//state`.
 5. `//http`, `//server`, `//packs`, and `mote serve` under `tests/api.py`.
-6. `//agent` with its TUI, and the rest of `//mote` (`models`, `dump`, `weights`, `logits`, `drafts`).
+6. `//agent` with its TUI, and the rest of `//moter` (`models`, `dump`, `weights`, `logits`, `drafts`).
 7. Proofs: rename the files to `.rt`, start with `//quants` and `//tokenizer`, and remove `proved = False` one
    crate at a time.
 
