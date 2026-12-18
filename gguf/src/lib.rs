@@ -252,32 +252,32 @@ impl<'a> Reader<'a> {
         Ok(&self.buf[start..self.pos])
     }
 
-    fn u8(&mut self) -> Result<u8, Error> {
+    fn read_u8(&mut self) -> Result<u8, Error> {
         Ok(self.take(1)?[0])
     }
 
-    fn u16(&mut self) -> Result<u16, Error> {
+    fn read_u16(&mut self) -> Result<u16, Error> {
         let b = self.take(2)?;
         Ok(u16::from_le_bytes([b[0], b[1]]))
     }
 
-    fn u32(&mut self) -> Result<u32, Error> {
+    fn read_u32(&mut self) -> Result<u32, Error> {
         let b = self.take(4)?;
         Ok(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
     }
 
-    fn u64(&mut self) -> Result<u64, Error> {
+    fn read_u64(&mut self) -> Result<u64, Error> {
         let b = self.take(8)?;
         Ok(u64::from_le_bytes([b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7]]))
     }
 
     fn string(&mut self) -> Result<&'a [u8], Error> {
-        let n = self.u64()?;
+        let n = self.read_u64()?;
         self.take(n)
     }
 
     fn string_span(&mut self) -> Result<Span, Error> {
-        let n = self.u64()?;
+        let n = self.read_u64()?;
         let start = self.pos;
         let len = self.take(n)?.len();
         Ok(Span { start, len })
@@ -285,30 +285,30 @@ impl<'a> Reader<'a> {
 
     fn scalar(&mut self, t: ValueType) -> Result<Value<'static>, Error> {
         Ok(match t {
-            ValueType::U8 => Value::Uint(self.u8()? as u64),
-            ValueType::U16 => Value::Uint(self.u16()? as u64),
-            ValueType::U32 => Value::Uint(self.u32()? as u64),
-            ValueType::U64 => Value::Uint(self.u64()?),
-            ValueType::I8 => Value::Int((self.u8()? as i8) as i64),
-            ValueType::I16 => Value::Int((self.u16()? as i16) as i64),
-            ValueType::I32 => Value::Int((self.u32()? as i32) as i64),
-            ValueType::I64 => Value::Int(self.u64()? as i64),
-            ValueType::F32 => Value::Float(f32::from_bits(self.u32()?) as f64),
-            ValueType::F64 => Value::Float(f64::from_bits(self.u64()?)),
-            ValueType::Bool => Value::Bool(self.u8()? != 0),
+            ValueType::U8 => Value::Uint(self.read_u8()? as u64),
+            ValueType::U16 => Value::Uint(self.read_u16()? as u64),
+            ValueType::U32 => Value::Uint(self.read_u32()? as u64),
+            ValueType::U64 => Value::Uint(self.read_u64()?),
+            ValueType::I8 => Value::Int((self.read_u8()? as i8) as i64),
+            ValueType::I16 => Value::Int((self.read_u16()? as i16) as i64),
+            ValueType::I32 => Value::Int((self.read_u32()? as i32) as i64),
+            ValueType::I64 => Value::Int(self.read_u64()? as i64),
+            ValueType::F32 => Value::Float(f32::from_bits(self.read_u32()?) as f64),
+            ValueType::F64 => Value::Float(f64::from_bits(self.read_u64()?)),
+            ValueType::Bool => Value::Bool(self.read_u8()? != 0),
             ValueType::String | ValueType::Array => return Err(Error::BadValueType),
         })
     }
 
     fn value(&mut self) -> Result<Stored, Error> {
-        let t = ValueType::from_id(self.u32()?);
+        let t = ValueType::from_id(self.read_u32()?);
         if t == Some(ValueType::String) {
             return Ok(Stored::String(self.string_span()?));
         }
         if t == Some(ValueType::Array) {
-            let et = ValueType::from_id(self.u32()?);
+            let et = ValueType::from_id(self.read_u32()?);
             // A u64 always fits a usize on x86-64, where Zig's `std.math.cast` can't fail.
-            let len = self.u64()? as usize;
+            let len = self.read_u64()? as usize;
             let start = self.pos;
             let elem_type = match et {
                 Some(elem_type) => elem_type,
@@ -402,12 +402,12 @@ fn parse(bytes: &[u8], shard: u32) -> Result<Part, Error> {
     if reader.take(4)? != &b"GGUF"[..] {
         return Err(Error::BadMagic);
     }
-    let version = reader.u32()?;
+    let version = reader.read_u32()?;
     if version < 2 || version > 3 {
         return Err(Error::UnsupportedVersion);
     }
-    let n_tensors = reader.u64()?;
-    let n_kv = reader.u64()?;
+    let n_tensors = reader.read_u64()?;
+    let n_kv = reader.read_u64()?;
 
     let mut kv: HashMap<Vec<u8>, Stored> = HashMap::new();
     for _ in 0..n_kv {
@@ -423,16 +423,16 @@ fn parse(bytes: &[u8], shard: u32) -> Result<Part, Error> {
     let mut pending: Vec<(Vec<u8>, Tensor)> = Vec::new();
     for _ in 0..n_tensors {
         let name = reader.string()?.to_vec();
-        let n_dims = reader.u32()?;
+        let n_dims = reader.read_u32()?;
         if n_dims > 4 {
             return Err(Error::BadTensor);
         }
         let mut dims = [1u64; 4];
         for d in 0..n_dims as usize {
-            dims[d] = reader.u64()?;
+            dims[d] = reader.read_u64()?;
         }
-        let type_id = reader.u32()?;
-        let offset = reader.u64()?;
+        let type_id = reader.read_u32()?;
+        let offset = reader.read_u64()?;
         pending.push((name, Tensor { dims, n_dims, type_id, shard, offset, size: 0 }));
     }
 
