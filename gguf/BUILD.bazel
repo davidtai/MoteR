@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The zero-copy GGUF reader (mote's src/gguf.zig). Its mappings come from //sys. mote has no test of its own for
+# it: //tokenizer's oracle test and, later, `mote selftest` and the CUDA real-tensor test read real packs through it.
+rattle_library(
+    name = "gguf",
+    proved = False,
+    deps = [
+        "//quants",
+        "//sys",
+        "@rattle//library/std",
+    ],
+)
