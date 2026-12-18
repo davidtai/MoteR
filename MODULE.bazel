@@ -1,0 +1,7 @@
+"""mote ported to Rattle. It uses Rattle's rules from a clone of Rattle beside this one, as rattle/tests/outside does."""
+
+bazel_dep(name = "rattle")
+local_path_override(
+    module_name = "rattle",
+    path = "../rattle/rattle",  # .bazelrc has this path too.
+)
