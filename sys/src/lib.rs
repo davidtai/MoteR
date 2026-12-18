@@ -1,10 +1,10 @@
 //! The libc calls that Rattle's std doesn't have. This crate is the one owner of mote's `extern "C"` imports, so
-//! later slices add theirs here: dlopen and dlsym for CUDA, fork, execve, pipe and waitpid for the agent's bash
-//! and the pack download, termios for the TUI.
+//! later slices add theirs here: fork, execve, pipe and waitpid for the agent's bash and the pack download,
+//! termios for the TUI.
 //!
-//! For now it has a read-only file mapping, for the GGUF reader.
+//! It has a read-only file mapping, for the GGUF reader, and `dlopen` and `dlsym`, for the CUDA driver and NVRTC.
 
-use std::ffi::{c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CString};
 use std::fs::File;
 use std::os::fd::AsRawFd;
 use std::ptr;
@@ -12,6 +12,9 @@ use std::ptr;
 unsafe extern "C" {
     fn mmap(address: *mut c_void, length: usize, protection: c_int, flags: c_int, fd: c_int, offset: i64) -> *mut c_void;
     fn munmap(address: *mut c_void, length: usize) -> c_int;
+    // In glibc's libc.so.6 since 2.34, so an empty `cc_deps` links them.
+    fn dlopen(path: *const c_char, flags: c_int) -> *mut c_void;
+    fn dlsym(handle: *mut c_void, name: *const c_char) -> *mut c_void;
 }
 
 const PROT_READ: c_int = 1;
@@ -49,5 +52,37 @@ impl Drop for Mapping {
         unsafe {
             munmap(self.start as *mut c_void, self.len);
         }
+    }
+}
+
+const RTLD_NOW: c_int = 2;
+
+/// A shared object opened with `dlopen`. Nothing closes it, so the addresses of its symbols stay valid until the
+/// process ends.
+#[derive(Clone, Copy)]
+pub struct Library {
+    handle: *mut c_void,
+}
+
+impl Library {
+    /// `dlopen(path, RTLD_NOW)`. `None` if the loader can't find or load it, or if `path` holds a zero byte.
+    pub fn open(path: &str) -> Option<Library> {
+        let path = CString::new(path.as_bytes().to_vec()).ok()?;
+        let handle = unsafe { dlopen(path.as_bytes_with_nul().as_ptr() as *const c_char, RTLD_NOW) };
+        if handle.is_null() {
+            return None;
+        }
+        Some(Library { handle })
+    }
+
+    /// The address of the symbol `name`, as `dlsym` gives it. `None` for a null address. The caller turns it into
+    /// a pointer of the function's type, and so has to know that type.
+    pub fn symbol(&self, name: &str) -> Option<*mut c_void> {
+        let name = CString::new(name.as_bytes().to_vec()).ok()?;
+        let address = unsafe { dlsym(self.handle, name.as_bytes_with_nul().as_ptr() as *const c_char) };
+        if address.is_null() {
+            return None;
+        }
+        Some(address)
     }
 }

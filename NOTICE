@@ -5,6 +5,9 @@ Mote is distributed under the MIT License (see LICENSE), and so is this port. Mo
 incorporates third-party work that remains under its own license. The parts of it
 that this port carries are listed below, with the files that carry them here.
 
+The CUDA kernel sources in `kernels/` (`cuda/`, `blocks/`, `tables/` and
+`quant_types.h`) are Mote's own files, copied unchanged from Mote's `kernels/`.
+
 --------------------------------------------------------------------------------
 mlx-serve
 https://github.com/ddalcu/mlx-serve
@@ -12,7 +15,9 @@ Copyright (c) 2026 David Dalcu
 Licensed under the MIT License.
 
 The GGUF reader (`gguf/src/lib.rs`) and the CPU dequant (`quants/src/lib.rs`) are
-ports of Mote's, which are lifted from mlx-serve's GGUF backend.
+ports of Mote's, which are lifted from mlx-serve's GGUF backend. The block decoders
+(`kernels/blocks/*.h`) are Mote's files, unchanged, which are lifted from
+mlx-serve's GGUF backend.
 
 --------------------------------------------------------------------------------
 llama.cpp
@@ -20,8 +25,9 @@ https://github.com/ggml-org/llama.cpp
 Copyright (c) 2023-2026 The ggml authors
 Licensed under the MIT License.
 
-`quants/src/iq_tables.rs` is converted from Mote's `src/iq_tables.zig`, generated
-from ggml/src/ggml-common.h. `quants/src/lib.rs` is a port of the reference
+`quants/src/iq_tables.rs` is converted from Mote's `src/iq_tables.zig`, and
+`kernels/tables/*.h` are Mote's files, unchanged: both are generated from
+ggml/src/ggml-common.h. `quants/src/lib.rs` is a port of the reference
 dequantization in ggml/src/ggml-quants.c, and `tests/fixtures/*.bin` hold ggml's
 own dequant output.
 

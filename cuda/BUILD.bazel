@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The CUDA driver API and NVRTC, opened with dlopen at run time (mote's src/cuda.zig and src/gpu.zig). It calls
+# through `extern "C" fn` pointers, so it names `cc_deps`, and so does every binary above it. The `static` mutex
+# that holds the device needs `const_eval`.
+rattle_library(
+    name = "cuda",
+    cc_deps = [],
+    const_eval = True,
+    proved = False,
+    deps = [
+        "//sys",
+        "@rattle//library/std",
+    ],
+)
