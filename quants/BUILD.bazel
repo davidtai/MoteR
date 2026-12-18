@@ -1,0 +1,16 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# ggml types, block geometry and the CPU reference dequant (mote's src/quants.zig and src/iq_tables.zig).
+rattle_library(
+    name = "quants",
+    proved = False,
+    test_deps = ["//tests/fixtures:quant_fixtures"],
+    deps = ["@rattle//library/std"],
+)
+
+rattle_test(
+    name = "quants_test",
+    size = "small",
+    crate = ":quants",
+    proved = False,
+)
