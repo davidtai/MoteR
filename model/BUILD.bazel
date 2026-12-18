@@ -1,0 +1,38 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The Qwen4 trunk (mote's src/model.zig and src/sample.zig): the weights on the card, the forward as data, the MTP
+# head's drafts, CPU sampling, and the teacher forcing of `moter logits` and `moter drafts`. //sys gives the mapping
+# that warms the n-gram table.
+rattle_library(
+    name = "model",
+    proved = False,
+    test_deps = ["//tokenizer"],
+    deps = [
+        "//cuda",
+        "//gguf",
+        "//kernels",
+        "//quants",
+        "//sys",
+        "@rattle//library/std",
+    ],
+)
+
+# Needs an NVIDIA GPU (compute capability 8.0 or later), the driver, NVRTC and a real pack with its MTP head:
+#   bazel test //model:model_test --test_env=MOTE_KERNELS=$PWD/kernels \
+#     --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf --nocache_test_results
+# Add --test_env=CUDA_PATH=... as for //kernels:kernels_test. The pack loads once, and every kernel compiles on the
+# first forward of its width (HOME is the test's own folder, so nothing is cached between runs): the one test gets an
+# hour. "local" runs it outside the sandbox, as //kernels:kernels_test does. Run it inside a GPU window of the box.
+rattle_test(
+    name = "model_test",
+    size = "enormous",
+    args = ["3600"],
+    cc_deps = [],
+    crate = ":model",
+    foreign_stack = 2 << 20,
+    proved = False,
+    tags = [
+        "local",
+        "manual",
+    ],
+)
