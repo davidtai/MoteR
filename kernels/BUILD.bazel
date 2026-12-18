@@ -1,0 +1,47 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The CUDA part of mote's src/kernels.zig: the kernel sources' include resolution, their macro specialisation, the
+# pipeline cache and the launch shapes. The sources themselves (cuda/, blocks/, tables/, quant_types.h) are mote's,
+# unchanged, and are read at run time from MOTE_KERNELS or from kernels/ beside the executable, as in mote.
+rattle_library(
+    name = "kernels",
+    proved = False,
+    test_deps = ["//tests/fixtures:quant_fixtures"],
+    deps = [
+        "//cuda",
+        "//quants",
+        "@rattle//library/std",
+    ],
+)
+
+# The kernel sources, for a binary or package that puts them beside the executable.
+filegroup(
+    name = "sources",
+    srcs = glob([
+        "cuda/*",
+        "blocks/*.h",
+        "tables/*.h",
+        "quant_types.h",
+    ]),
+    visibility = ["//visibility:public"],
+)
+
+# Needs an NVIDIA GPU, the driver and NVRTC. rattle_test takes no `data`, so the sources come by path:
+#   bazel test //kernels:kernels_test --test_env=MOTE_KERNELS=$PWD/kernels --nocache_test_results
+# Add --test_env=CUDA_PATH=... if the toolkit's headers aren't in /usr/local/cuda/include or the other usual places.
+# "local" runs it outside the sandbox, which then can't hide /dev/nvidia*. The harness is a binary above //cuda's
+# foreign calls, so it names `cc_deps`. NVRTC and the driver run on the foreign stack, which gets 2 MiB here in
+# place of Rattle's default 100 KiB.
+rattle_test(
+    name = "kernels_test",
+    size = "medium",
+    args = ["600"],
+    cc_deps = [],
+    crate = ":kernels",
+    foreign_stack = 2 << 20,
+    proved = False,
+    tags = [
+        "local",
+        "manual",
+    ],
+)
