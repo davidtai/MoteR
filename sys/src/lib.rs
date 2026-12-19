@@ -4,7 +4,7 @@
 //! - Raw reads and writes of a descriptor, `poll` and `isatty`: mote's `os.writeAll`, its key and line reads and
 //!   the server's check for a client that left.
 //! - termios and the window size, for the agent's TUI.
-//! - `fork`, `execve` and `waitpid`, for the agent's bash tool and the pack download's curl. Rattle's std can't
+//! - `posix_spawn` and `waitpid`, for the agent's bash tool and the pack download's curl. Rattle's std can't
 //!   start a process.
 //! - `statvfs`, for the free space a download needs.
 

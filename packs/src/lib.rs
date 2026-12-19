@@ -3,7 +3,7 @@
 //! downloaded; `moter models` lists them all. Ported from mote's src/models.zig.
 //!
 //! The packs are looked for where mote looks, and downloaded where mote downloads them (`~/.mote/models`), so the
-//! two share what either has fetched. curl does the download, through `sys::run` (fork and execve), as in mote.
+//! two share what either has fetched. curl does the download, through `sys::run` (`posix_spawn`), as mote ran it.
 
 /// What looking for packs can fail with. The names are Zig's.
 #[derive(Debug)]
