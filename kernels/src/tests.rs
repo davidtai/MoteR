@@ -130,9 +130,11 @@ fn dequant_matches_cpu(ty: GgmlType) {
 
     let launch = ks.dequant(ty, n).unwrap();
     let mut c = dev.commands();
+    // On CUDA, binding a pipeline clears the buffers bound before it (mote's cuda.zig), so they come after it.
+    c.set_pipeline(launch.pipeline);
     c.set_buffer(&w, 0, 0);
     c.set_buffer(&o, 0, 1);
-    c.launch(&launch);
+    c.dispatch(launch.groups, launch.group);
     c.commit();
     dev.fetch(&o, 0, n * 4);
     c.wait().unwrap();
