@@ -55,10 +55,11 @@ parallel without editing the same files.
 | `src/chat.zig` | 557 | `//chat` | `lib.rs` | 2 |
 | `src/cuda.zig`, `src/gpu.zig` | 554 | `//cuda` | `lib.rs` | 3 (written) |
 | `src/kernels.zig` (CUDA part), `kernels/cuda`, `kernels/blocks`, `kernels/tables`, `kernels/quant_types.h` | 513 | `//kernels` | `lib.rs`, the sources unchanged | 3 (written) |
-| `src/model.zig`, `src/sample.zig` | 1,793 | `//model` | `lib.rs`, `sample.rs` | 4 |
-| `src/state.zig` | 255 | `//state` | `lib.rs` | 4 |
+| `src/model.zig`, `src/sample.zig` | 1,793 | `//model` | `lib.rs`, `program.rs`, `forward.rs`, `sample.rs`; the `logits` subcommand's core in `debug.rs` | 4 (written) |
+| `src/state.zig` | 255 | `//state` | `lib.rs` | 4 (written) |
+| `src/vision_none.zig` | 22 | `//vision` | `lib.rs` | 4 (written) |
 | `src/http.zig` | 178 | `//http` | `lib.rs` | 5 |
-| `src/api.zig`, `src/vision_none.zig` | 450 | `//server` | `lib.rs`, `vision.rs` | 5 |
+| `src/api.zig` | 430 | `//server` | `lib.rs` | 5 |
 | `src/models.zig` | 345 | `//packs` | `lib.rs` | 5 |
 | `src/agent.zig`, `src/tui.zig` | 885 | `//agent` | `lib.rs`, `tui.rs` | 6 |
 | `src/main.zig` | 340 | `//moter` | `main.rs` | 6 |
@@ -91,10 +92,11 @@ place that uses it:
 | `//chat` | tokenizer, json | The Qwen4 chat renderer and the reply parser. |
 | `//cuda` | sys | The CUDA driver API and NVRTC through `dlopen`, behind the surface that `gpu.zig` gives. `cuda::Launch` is here, so that `Commands::launch` can take it. |
 | `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes. The package also holds mote's CUDA kernel sources (`:sources`). |
-| `//model` | gguf, quants, cuda, kernels | The Qwen4 trunk, the forward as data, CPU sampling. |
-| `//state` | model | Conversation slots and the prefix cache. |
+| `//model` | gguf, quants, cuda, kernels, sys | The Qwen4 trunk, the forward as data, the MTP head's drafts, CPU sampling, teacher forcing (`moter logits`, `moter drafts`). |
+| `//state` | model, cuda | Conversation slots, the prefix cache, the drafted decode. |
+| `//vision` | cuda, kernels | mote's `vision_none.zig`: no tower on Linux, so a request with an image is told so. |
 | `//http` | sys, std | Blocking HTTP/1.1 with server-sent events. |
-| `//server` | http, chat, json, model, state, tokenizer | The OpenAI-compatible endpoints. |
+| `//server` | http, chat, json, model, state, tokenizer, vision | The OpenAI-compatible endpoints. |
 | `//packs` | gguf, model, sys | The pack search and download. |
 | `//agent` | chat, json, http, server, sys | The terminal coding agent and its TUI. |
 | `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []` and `proved = False`. |
@@ -147,7 +149,23 @@ Tests run the real code on real data. No test checks source text, and no test fa
    host copy of, and its expert gather test passes 7 arguments to `moeGather`, which takes 8. The port's test
    uses `host_buffer`, `publish` and `fetch`. Still to port, in the same way: matvec (1 to 8 rows, pairs), the
    expert gather and the real-tensor test (`MOTE_TEST_GGUF`). mote's qgemm test has no CUDA kernel to run.
-5. **Model (slice 4).** `tests/model.py` and `tests/model.sh` against the mlx-serve oracle, as in mote.
+5. **Model (slice 4).**
+   - **`//model:model_test` (written, manual, needs a GPU and a pack with its MTP head).** The half of
+     `tests/model.py` that needs no oracle, with its prompt and bars: a user turn of 2,380 tokens (past QSA's
+     budget) in the chat template, then a greedy reply of 16 tokens (the trunk's own, where model.py's is
+     mlx-serve's), teacher-forced at 1, 8 and 4096 rows a forward. Over the last 17 positions, 8 against 1 within
+     0.001 (max) and 8 against 4096 within 0.1 (mean). The MTP head's pick is the token that came at more than 15%
+     of positions, 1 against 8 rows within 0.001 (max), 1 against 4096 within 0.05 (median of the last 16). The
+     text is source code, as model.py's was: the kernel sources under `MOTE_KERNELS`, tokenized by `//tokenizer`.
+     The pack loads once, with its MTP head, for all of it.
+   - **`//state:state_test` (written, manual, same needs).** mote has no test of `state.zig` but `tests/api.py`.
+     This one runs `Cache::acquire`, `Slot::prefill` and `Slot::next` on a prompt of a few tokens: the drafted
+     reply (MTP drafts and copied drafts, checked by forwards of several rows) equals the greedy reply of plain
+     one-token forwards, token for token, and a prompt the cache holds resumes from its mark, after another
+     conversation in another slot, with the first token's top 5 the same to the bit and the same reply.
+   - **The oracle half.** `tests/model.py` and `tests/model.sh` against mlx-serve, as in mote, once `//moter` has
+     `logits` and `drafts`: each calls `model::logits(path, ids_path, rows, drafts)`, which prints mote's lines.
+     mlx-serve runs on a Mac, so the oracle's side of the run needs one on the network or its outputs saved.
 6. **Server (slice 5).** `tests/api.py` and `tests/api.sh` run unchanged against the Rattle `mote serve`.
 
 ## Slices
@@ -157,7 +175,8 @@ Tests run the real code on real data. No test checks source text, and no test fa
 2. `//json` and `//chat`, and `moter selftest` in a first `//moter` binary.
 3. **Written:** `//cuda`, `//kernels`, mote's CUDA kernel sources and the GPU dequant test. Next on a box: the
    first build, and `bazel test //kernels:kernels_test`.
-4. `//model` and `//state`.
+4. **Written:** `//model`, `//state`, `//vision` and their GPU tests. Next on a box, inside a GPU window: the
+   first build, then `bazel test //model:model_test` and `//state:state_test` (see their BUILD files).
 5. `//http`, `//server`, `//packs`, and `mote serve` under `tests/api.py`.
 6. `//agent` with its TUI, and the rest of `//moter` (`models`, `dump`, `weights`, `logits`, `drafts`).
 7. Proofs: rename the files to `.rt`, start with `//quants` and `//tokenizer`, and remove `proved = False` one
@@ -209,4 +228,9 @@ The slice-1 code depends on these points. The first box build answers them.
   `//kernels` has no `qgemm`, and `//model` (slice 4) must not take that path on CUDA. the test box (sm_120) is not
   affected.
 - `tests/quants.zig` can't run on CUDA (see the test plan, item 4).
+- mote's `forward` writes an image token's rows into the streams through `scratch.h.as(f32)`, the host view of a
+  buffer that has none on CUDA, so it would panic there. No image reaches it on Linux, where `vision_none.zig`
+  refuses every picture. `//model` writes the rows through a pinned row and device copies (`stage_image_row`).
+- mote's chunk kernels use `mma.sync.m16n8k16`, which needs sm_80, so on a card below compute capability 8 the
+  whole chunk family fails, not only `qgemm`. `//model` refuses such a card at load (`Error::UnsupportedGpu`).
 

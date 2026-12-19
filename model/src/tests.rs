@@ -8,9 +8,12 @@
 //!   its attention reads must be the same whichever forwards wrote it: 1 against 8 rows within 0.001 at every
 //!   position, 1 against 4096 within 0.05 at the median of the last 16.
 //!
-//! The text is 2,380 tokens, past the indexer's budget of 2,048, so QSA picks the blocks each query attends, as in
-//! model.py's long prompt. It is source code, as model.py's was (it read src/model.zig): this repository's CUDA
-//! kernels, from MOTE_KERNELS.
+//! The prompt is model.py's long prompt: a user turn of 2,380 tokens of text, past the indexer's budget of 2,048, so
+//! QSA picks the blocks each query attends, in the chat template up to `<think>`, then a reply of 16 tokens. The text
+//! is source code, as model.py's was (it read src/model.zig): this repository's CUDA kernels, from MOTE_KERNELS.
+//! model.py's reply is mlx-serve's greedy one; here it is the trunk's own, from plain forwards. As in model.py, the
+//! trunk's checks take the last 17 positions and the head's chunk check the last 16: the reply, where the model is
+//! sure, and where the rounding of halfs moves a pick by no more than the bars.
 //!
 //! It needs an NVIDIA GPU with the driver and NVRTC, MOTE_KERNELS naming this repository's kernels/ folder, and
 //! MOTE_TEST_GGUF naming the first shard of a Qwen4-35B-A3B pack with its MTP head (see model/BUILD.bazel). The model
@@ -18,10 +21,15 @@
 
 use std::collections::HashMap;
 
-use crate::{teacher_force, Fit, Model};
+use crate::{teacher_force, Cand, Fit, Model, State};
 
-/// Tokens of the long prompt: model.py's `text[:2380]`.
+/// Tokens of the long prompt's text: model.py's `text[:2380]`.
 const LONG: usize = 2380;
+/// model.py's `HEAD` and `TAIL`: `<|im_start|>user\n` .. `<|im_end|>\n<|im_start|>assistant\n<think>`.
+const HEAD: [u32; 3] = [248045, 846, 198];
+const TAIL: [u32; 6] = [248046, 198, 248045, 74455, 198, 248068];
+/// model.py's `GEN`: tokens of the reply.
+const GEN: usize = 16;
 
 /// The kernel sources the text is made of, in this order.
 const SOURCES: [&str; 8] = [
@@ -112,8 +120,15 @@ fn check(failures: &mut usize, name: &str, ok: bool, detail: String) {
     eprintln!("{} {}: {}", if ok { "ok  " } else { "FAIL" }, name, detail);
 }
 
-/// The long prompt: the kernel sources, tokenized, cut to `LONG` tokens.
-fn long_prompt(md: &Model) -> Vec<u32> {
+/// The positions of both runs from `from` on, ascending.
+fn shared_from(a: &HashMap<usize, Top>, b: &HashMap<usize, Top>, from: usize) -> Vec<usize> {
+    let mut at = shared(a, b);
+    at.retain(|k| *k >= from);
+    at
+}
+
+/// The long prompt's text: the kernel sources, tokenized, cut to `LONG` tokens.
+fn long_text(md: &Model) -> Vec<u32> {
     let dir = std::env::var("MOTE_KERNELS").expect("MOTE_KERNELS names this repository's kernels/ folder");
     let tok = tokenizer::Tokenizer::new(&md.file).unwrap();
     let mut text: Vec<u8> = Vec::new();
@@ -128,20 +143,45 @@ fn long_prompt(md: &Model) -> Vec<u32> {
     ids
 }
 
+/// `HEAD`, the text, `TAIL`, then the trunk's greedy reply of `GEN` tokens, from plain forwards: the prompt in
+/// chunks up to its last token, then a token a forward.
+fn long_prompt(md: &mut Model) -> Vec<u32> {
+    let mut ids: Vec<u32> = HEAD.to_vec();
+    ids.extend_from_slice(&long_text(md));
+    ids.extend_from_slice(&TAIL);
+    let mut st = State::new(md).unwrap();
+    let last = ids.len() - 1;
+    let mut at = 0;
+    while at < last {
+        let n = if last - at < md.chunk_rows { last - at } else { md.chunk_rows };
+        md.forward(&mut st, &ids[at..at + n], 0, false).unwrap();
+        at += n;
+    }
+    md.forward(&mut st, &ids[last..], 0, true).unwrap();
+    for _ in 0..GEN {
+        let mut best = [Cand { id: 0, logit: 0.0 }];
+        md.top(0, &mut best);
+        ids.push(best[0].id);
+        md.forward(&mut st, &[best[0].id], 0, true).unwrap();
+    }
+    ids
+}
+
 #[test]
 fn forwards_of_every_width_and_the_mtp_head_agree() {
     let path = std::env::var("MOTE_TEST_GGUF").expect("MOTE_TEST_GGUF names the first shard of a Qwen4-35B-A3B pack");
-    let mut md = Model::load(&path, Some(LONG), true, None, Fit::default()).unwrap();
+    let ctx = HEAD.len() + LONG + TAIL.len() + GEN + 1;
+    let mut md = Model::load(&path, Some(ctx), true, None, Fit::default()).unwrap();
     assert!(md.hp.mtp, "the pack has no MTP head");
-    let ids = long_prompt(&md);
+    let ids = long_prompt(&mut md);
     let mut failures = 0;
 
-    // The trunk: 8 rows a forward is the reference, as in model.py's long prompt.
+    // The trunk: 8 rows a forward is the reference, as in model.py's long prompt, over its last GEN + 1 positions.
     let eight = run(&mut md, &ids, 8, false);
     let one = run(&mut md, &ids, 1, false);
     let chunk = run(&mut md, &ids, 4096, false);
     for (rows, other) in [(1usize, &one), (4096usize, &chunk)] {
-        let at = shared(&eight, other);
+        let at = shared_from(&eight, other, ids.len() - GEN - 1);
         let g = gaps(&eight, other, &at);
         let ok = if rows > 8 { mean(&g) < 0.1 } else { max(&g) < 0.001 };
         check(

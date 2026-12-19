@@ -18,8 +18,9 @@ use model::{Cand, Fit, Model, State};
 /// Tokens of each reply.
 const REPLY: usize = 64;
 
-const PROMPT: &[u8] = b"fn fibonacci(n: u64) -> u64 {\n    match n {";
-const OTHER: &[u8] = b"The three primary colors are";
+/// A few tokens each, with no digits (the tokenizer splits numbers into single digits).
+const PROMPT: &[u8] = b"The capital of France is";
+const OTHER: &[u8] = b"Roses are red, violets are";
 
 fn encode(md: &Model, text: &[u8]) -> Vec<u32> {
     let tok = tokenizer::Tokenizer::new(&md.file).unwrap();
