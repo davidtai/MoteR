@@ -35,6 +35,8 @@ bazel test //kernels:kernels_test --test_env=MOTE_KERNELS=$PWD/kernels --nocache
 bazel test //json:json_test
 bazel test //chat:chat_test --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf
 bazel run //moter -- selftest /path/to/pack-00001-of-0000N.gguf $PWD/tests/fixtures/oracle.json
+bazel test //agent:agent_test
+tests/api.sh /path/to/pack-00001-of-0000N.gguf
 ```
 
 `kernels_test` needs the GPU. It is tagged `local`, so it runs outside Bazel's sandbox. Add
@@ -60,11 +62,12 @@ parallel without editing the same files.
 | `src/kernels.zig` (CUDA part), `kernels/cuda`, `kernels/blocks`, `kernels/tables`, `kernels/quant_types.h` | 513 | `//kernels` | `lib.rs`, the sources unchanged | 3 (written) |
 | `src/model.zig`, `src/sample.zig` | 1,793 | `//model` | `lib.rs`, `sample.rs` | 4 |
 | `src/state.zig` | 255 | `//state` | `lib.rs` | 4 |
-| `src/http.zig` | 178 | `//http` | `lib.rs` | 5 |
-| `src/api.zig`, `src/vision_none.zig` | 450 | `//server` | `lib.rs`, `vision.rs` | 5 |
-| `src/models.zig` | 345 | `//packs` | `lib.rs` | 5 |
-| `src/agent.zig`, `src/tui.zig` | 885 | `//agent` | `lib.rs`, `tui.rs` | 6 |
-| `src/main.zig` | 340 | `//moter` | `main.rs`, `selftest.rs` | 2 (argument parsing, `selftest`), 6 (the rest) |
+| `src/http.zig` | 178 | `//http` | `lib.rs` | 5 (written) |
+| `src/api.zig` | 430 | `//server` | `lib.rs`, `base64.rs` | 5 (written) |
+| `src/vision_none.zig` | 20 | `//vision` | (slice 4's) | 4 |
+| `src/models.zig` | 345 | `//packs` | `lib.rs` | 5 (written) |
+| `src/agent.zig`, `src/tui.zig` | 885 | `//agent` | `lib.rs`, `tui.rs` | 6 (written) |
+| `src/main.zig` | 340 | `//moter` | `main.rs`, `selftest.rs`, `serve.rs`, `debug.rs` | 2 (argument parsing, `selftest`), 6 (written: the rest) |
 | `src/os.zig` | 216 | (split) | see below | each slice |
 | `src/metal.zig`, `src/vision.zig`, `kernels/*.metal` | - | none | out of scope | - |
 | libc imports of every file | - | `//sys` | `lib.rs` | each slice |
@@ -74,9 +77,10 @@ place that uses it:
 
 | os.zig part | Replacement |
 |---|---|
-| `out`, `writeAll` | `std::io::Write` on `stdout` or a raw fd |
+| `out`, `writeAll` | `sys::out` and `sys::write_all`: raw, unbuffered writes, so that the TUI's escapes, the agent's text and the binary's lines keep their order |
 | `nowNs`, `msSince`, `unixTime` | `std::time::Instant`, `std::time::SystemTime` |
 | `statSize`, `fileSize`, `readFile` | `std::fs::metadata`, `std::fs::read` |
+| `writeFileAtomic` | not used by slices 5 and 6 |
 | `makeDirs` | `std::fs::create_dir_all` |
 | `exeDir` | `std::env::current_exe` and `canonicalize` |
 | `Mutex` | `std::sync::Mutex` |
@@ -96,11 +100,11 @@ place that uses it:
 | `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes. The package also holds mote's CUDA kernel sources (`:sources`). |
 | `//model` | gguf, quants, cuda, kernels | The Qwen4 trunk, the forward as data, CPU sampling. |
 | `//state` | model | Conversation slots and the prefix cache. |
-| `//http` | sys, std | Blocking HTTP/1.1 with server-sent events. |
-| `//server` | http, chat, json, model, state, tokenizer | The OpenAI-compatible endpoints. |
-| `//packs` | gguf, model, sys | The pack search and download. |
-| `//agent` | chat, json, http, server, sys | The terminal coding agent and its TUI. |
-| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []` and `proved = False`. Now: chat, gguf, json, tokenizer. |
+| `//http` | sys, std | Blocking HTTP/1.1 with server-sent events, over std's `TcpListener` and `TcpStream`. |
+| `//server` | http, chat, json, model, state, tokenizer, vision | The OpenAI-compatible endpoints. `Server` holds what no request changes; an `Engine` (model, cache, tower, request count) behind one `Mutex` is what one generation at a time changes. |
+| `//packs` | cuda, gguf, model, sys | The pack search and download. |
+| `//agent` | chat, json, model, server, sys | The terminal coding agent and its TUI. `const_eval = True` for its statics. |
+| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []`, `foreign_stack = 2 << 20` and `proved = False`. |
 | `//tests/fixtures` | - | Test data, and the crates that genrules write from it. |
 
 ## Zig features with no Rattle equivalent
@@ -115,9 +119,9 @@ place that uses it:
 | `comptime` reflection over a struct's fields | `cuda.zig` `openLibrary` | One `transmute(symbol(..)?)` line a function in `Driver::open` and `Nvrtc::open`. |
 | `std.hash.Wyhash` | `cuda.zig` cache key | FNV-1a with 128 bits over the same inputs (source with macros, arch flag, NVRTC version). The cubins go to `~/.cache/moter`, apart from mote's `~/.cache/mote`, whose names come from the other hash. |
 | Buffers copied by value, freed by `deinit` | `cuda.zig` | `cuda::Buffer` owns its memory and frees it on drop, after it makes its context current. Launches take `&Buffer`. As in mote, a buffer is dropped only after its last launch has finished. |
-| `fork`, `execve`, `waitpid` | `agent.zig` (bash tool), `models.zig` (curl) | Imports in `//sys`. Rattle's std can't start a process. The child runs only `dup2`, `execve` and `_exit`, with `argv` and `envp` built before the `fork`, since another thread may hold the allocator. The child resets `SIGPIPE` and the signal mask before `execve` (FFI README). |
-| Signal handlers (`signal`, `sigaction`) | `agent.zig` (SIGINT), `tui.zig` (SIGWINCH) | `std::signal::Signals`, which reads signals from a descriptor. A Rattle function can't be a signal handler. `Signals::new` has to run before the first thread starts. |
-| Global `var` (no `static mut`) | `tui.zig` (`cooked`), `cuda.zig` (`init_lock`, the driver table) | The value moves into a struct that its user owns, or into a `static` `OnceLock` or `Mutex`. `//cuda` keeps its globals in one `Shared` that `Device::init` leaks once, and the device in `static DEVICE: Mutex<Option<Device>>` (`const_eval = True`). |
+| `fork`, `execve`, `waitpid` | `agent.zig` (bash tool), `models.zig` (curl) | `sys::run` (curl) and `sys::Child` (bash) in `//sys/src/process.rs`. Rattle's std can't start a process. The child calls only the imports (`setpgid`, `open`, `dup2`, `close`, `sigprocmask`, `signal`, `execve`, `_exit`), with every C string and pointer array built before the `fork`, since another thread may hold the allocator. It resets `SIGPIPE` and the signal mask before `execve` (FFI README). `envp` is built from `std::env::vars_os()`, which is the environment libc gave `main`, as mote's `environ` was. |
+| Signal handlers (`signal`, `sigaction`) | `agent.zig` (SIGINT), `tui.zig` (SIGWINCH) | `agent::listen` subscribes to SIGINT and SIGWINCH with `std::signal::Signals` first thing in agent mode, before the pack search starts the GPU and before any thread, and a watcher thread reads them. SIGINT when not busy closes the TUI and `_exit(130)`s, as mote's handler did (and now also during the download and the load, where mote died by the default action); when busy it sets `INTERRUPTED`. SIGWINCH sets the TUI's `RESIZED`; since nothing interrupts the key read now, it polls stdin in steps of 100 ms and looks at `RESIZED` between them. The API server subscribes to nothing, as mote. |
+| Global `var` (no `static mut`) | `tui.zig` (the screen), `agent.zig` (`busy`, `interrupted`), `cuda.zig` (`init_lock`, the driver table) | The value moves into a struct that its user owns, or into a `static` `OnceLock` or `Mutex`. `//cuda` keeps its globals in one `Shared` that `Device::init` leaks once, and the device in `static DEVICE: Mutex<Option<Device>>` (`const_eval = True`). The TUI's screen is `static SCREEN: Mutex<Option<Screen>>`, `Some` while the box is up, which the agent's thread, the loading line's thread and the signal watcher share; the keyboard's buffer is `static KEYS`; `busy` and `interrupted` are `AtomicBool`s. |
 | `union(enum)` | `gguf.zig` `Value`, `std.json.Value` | Rust enums. |
 | Non-exhaustive `enum(u32) { .., _ }` | `GgmlType`, `ValueType` | A Rust enum and `from_id(u32) -> Option<..>`. The tensor keeps its raw `type_id`. |
 | `packed struct` and `@bitCast` | tokenizer `Class` | A struct of four `bool`s and `is_none()`. |
@@ -129,8 +133,10 @@ place that uses it:
 | `std.json` with `number_string` and ordered objects | chat, api, agent | `//json`, written for the port. `chat.pyDumps` and `pyFloat` need the exact text of Python's `json.dumps`, so the crate keeps numbers as their text, and `json::number` sorts a number as Zig did (an `i64`, a finite `f64`, or text). `py_float` starts from `{:e}`, as Zig's started from `{e}`. |
 | An arena freed at once | json | A `Value` drops its children with a loop (`impl Drop for Value`), so a deeply nested request can't overflow the stack when it is freed. |
 | `@errorName` | selftest | `chat::Error::name` gives Zig's names. Other errors from `main` print as `error: {:?}`, which for an `io::Error` is not Zig's name. |
-| `poll` on sockets and pipes | http, agent | Imports in `//sys`. |
-| termios | tui | Imports in `//sys`. The cooked mode lives in the TUI's own struct. |
+| `poll` on sockets and pipes | http, agent | `sys::readable`. The server's check for a client that left is `poll` and then std's `TcpStream::peek`, which can't wait once `poll` has said readable. |
+| Threads that borrow the server | `http.zig` | `http::serve` takes a `&'static` context: `moter` leaks the `Server`, which mote kept for the process's life too. |
+| `std.base64`, `std.hash.Wyhash` | `api.zig` (images) | `server/src/base64.rs`, Zig's decoder's rules (padding required, no stray bits); FNV-1a for the image's cache key, which need only be the same for the same bytes in one process. |
+| termios | tui | `sys::Termios` (glibc's 60-byte `struct termios`) and `sys::window_size` (`ioctl` `TIOCGWINSZ`, declared once with a `link_name`, as the FFI README says for a variadic function). The cooked mode lives in the TUI's `Screen`. |
 
 ## Where the port's behaviour differs from mote
 
@@ -143,7 +149,22 @@ Output bytes are meant to match mote's. These differences are on purpose:
   ids are the same. After an error, the ids that `out` holds can differ, and every caller drops them. The image
   values that the renderer collects are copies.
 - **`//moter`:** the usage text says "this machine" for "this Mac" and has no `tower` command. An argument that
-  isn't UTF-8 aborts. mote's `os.out` silently dropped a line longer than 4,096 bytes; `moter` writes it.
+  isn't UTF-8 aborts. mote's `os.out` silently dropped a line longer than 4,096 bytes; `moter` writes it. `dump`
+  lists an array of arrays by its length and type only, where Zig read its elements as numbers. `weights` refuses
+  a tensor of a type the port can't decode (`UnsupportedTensorType`) where Zig would have reached `unreachable`.
+- **`//packs`:** "this machine" for "this Mac", and "`moter models`", "run moter again" where mote named itself.
+  The folders, the pack list, the download place (`~/.mote/models`) and the part files are mote's, so the two find
+  each other's packs. A directory entry whose name isn't UTF-8 is skipped (the GGUF reader takes a `&str`). Where a
+  file system gives no entry type, std asks `lstat`, so such a folder is walked where Zig skipped it.
+- **`//server`:** the image key is FNV-1a, not Wyhash (in-process only). The texts the API returns are mote's,
+  `"owned_by":"mote"` and the `--mmproj` hint included. A seed that no request gives comes from the wall clock's
+  nanoseconds, where mote read its monotonic clock.
+- **`//http`:** the listen backlog is std's 128 (mote's 64). Any failure to bind or listen reports `AddressInUse`.
+- **`//agent`:** the texts the model reads (system prompt, tools, results) and the greeting are mote's, "Mote"
+  included. When a conversation too long to summarize has its tool results cut to 2,000 bytes, the cut goes back to
+  a character's start, since a JSON string here is text (Zig cut at the byte). Ctrl-C before the agent's prompt
+  (during the download or the load) ends the program as at the prompt: the terminal is given back and the status is
+  130. The bash log is still `/tmp/mote-bash-<n>.log`, `<n>` the wall clock's nanoseconds.
 
 ## Test plan
 
@@ -174,7 +195,14 @@ Tests run the real code on real data. No test checks source text, and no test fa
    uses `host_buffer`, `publish` and `fetch`. Still to port, in the same way: matvec (1 to 8 rows, pairs), the
    expert gather and the real-tensor test (`MOTE_TEST_GGUF`). mote's qgemm test has no CUDA kernel to run.
 5. **Model (slice 4).** `tests/model.py` and `tests/model.sh` against the mlx-serve oracle, as in mote.
-6. **Server (slice 5).** `tests/api.py` and `tests/api.sh` run unchanged against the Rattle `mote serve`.
+6. **Server (slice 5, written).** `tests/api.py` is mote's, unchanged. `tests/api.sh <model.gguf>` builds
+   `//moter`, runs `selftest`, starts `moter <model> --no-agent` on port 8794 and a `--no-mtp` one on 8795, runs
+   `api.py` against them, and then gives the agent (piped stdin) a task that takes each of its four tools. It needs a
+   GPU and a real pack. mote has no unit tests of http.zig, api.zig, models.zig, agent.zig, tui.zig or os.zig.
+7. **Agent tools (`//agent:agent_test`, written).** The four tools on real files under `TEST_TMPDIR` and a real
+   `/bin/bash`: read's paging and its messages, write's directories, edit's matching rules (two disjoint edits, the
+   list as JSON text, not found, not unique, overlap, no change, no edits), bash's merged output, exit code, empty
+   output, `/dev/null` stdin, timeout, and the 2,000-line tail with the full output saved.
 
 ## Slices
 
@@ -186,14 +214,17 @@ Tests run the real code on real data. No test checks source text, and no test fa
 3. **Written:** `//cuda`, `//kernels`, mote's CUDA kernel sources and the GPU dequant test. Next on a box: the
    first build, and `bazel test //kernels:kernels_test`.
 4. `//model` and `//state`.
-5. `//http`, `//server`, `//packs`, and `mote serve` under `tests/api.py`.
-6. `//agent` with its TUI, and the rest of `//moter` (`models`, `dump`, `weights`, `logits`, `drafts`), at the places
-   that `moter/src/main.rs` marks. `serve` is a stub there that exits with 2. mote's `tower` command runs the macOS
-   vision tower, so the port has none.
+5. **Written, not built:** `//http`, `//server`, `//packs`, and `moter <model> --no-agent`. Next on a box, after
+   slice 4 merges: the first build, then `tests/api.sh`.
+6. **Written, not built:** `//agent` with its TUI, `//agent:agent_test`, and the rest of `//moter` (`serve` with the
+   agent as default, `models`, `dump`, `weights`, `logits`, `drafts`). mote's `tower` command runs the macOS vision
+   tower, so the port has none. Next on a box: `bazel test //agent:agent_test`, the agent case of `tests/api.sh`,
+   and a TUI session by hand (keys, paste, resize, Ctrl-C during a reply and at the prompt).
 7. Proofs: rename the files to `.rt`, start with `//quants` and `//tokenizer`, and remove `proved = False` one
    crate at a time.
 
-Slices 2 and 3 do not overlap and can run in parallel. Slice 4 needs 3.
+Slices 2 and 3 do not overlap and can run in parallel. Slice 4 needs 3. Slices 5 and 6 were written beside 4, against
+the API that the table below assumes, and build only once 4 has merged.
 
 ## Open questions about Rattle
 
@@ -244,6 +275,63 @@ The code depends on these points. The first box build answers them.
 | Does `self as i64` work on `Act`, which has explicit discriminants and no `repr`? (The same question as `GgmlType::id`.) | `kernels/src/lib.rs` `Act::id` |
 | Does `&quant_fixtures::Q4_0` coerce from `&[u8; N]` to `&'static [u8]` in a `match` arm? | `kernels/src/tests.rs` `fixture` |
 | Does `libcuda.so` of the CUDA 13.2 driver still export `cuEventElapsedTime`, `cuDeviceTotalMem_v2` and the other names of mote's table? mote uses the same names. | `cuda/src/lib.rs` `Driver::open` |
+
+### Slices 5 and 6 (`//http`, `//server`, `//packs`, `//agent`, `//moter`)
+
+| Question | Where |
+|---|---|
+| Does `Signals::new` succeed in `moter`'s `main` thread, before any thread? Does the runtime start none of its own first? | `agent/src/lib.rs` `listen` |
+| Does a process-directed SIGINT reach the `signalfd` while every Rattle thread and every CUDA thread (made later, so with the mask) blocks it? | `agent/src/lib.rs` `watch` |
+| Is calling the imports in a `fork`'s child safe in Rattle, given that the FFI README says the child "mustn't return to Rattle code" if another thread may have held a lock? The child runs only extern calls with values made before the `fork`. The fallback is `posix_spawn` with file actions and attributes (`setpgroup`, `setsigmask`, `setsigdefault`), which runs no Rattle code in the child. | `sys/src/process.rs` |
+| Do `#[link_name = "ioctl"]` and `#[link_name = "open"]` work in an `unsafe extern "C"` block of a `.rs` file? | `sys/src/terminal.rs`, `sys/src/process.rs` |
+| Can an `extern "C"` import return `()` for `_exit`, followed by `loop {}` to give `!`? | `sys/src/process.rs` `exit_now` |
+| Does a `#[repr(C)]` struct with a `[u8; 32]` field and a `u8` before it (`Termios`) get C's padding (60 bytes)? | `sys/src/terminal.rs` |
+| Do `static SCREEN: Mutex<Option<Screen>> = Mutex::new(None)` and `static KEYS: Mutex<Keys> = Mutex::new(Keys { typed: [0; 256], .. })` build with `const_eval = True`? | `agent/src/tui.rs` |
+| Is `std::signal` the path of `library/std/src/signal.rt`, and is `Signal::Interrupt` matched as `Ok(Signal::Interrupt)`? | `agent/src/lib.rs` |
+| Does `OsString::into_encoded_bytes` / `OsStr::as_encoded_bytes` exist on Rattle's types (`os/unix.rt` calls them)? Does `PathBuf::as_path().as_os_str()` reach it? | `sys/src/process.rs`, `packs/src/lib.rs`, `agent/src/lib.rs` `run`, `moter/src/serve.rs` |
+| Does `TcpListener::bind(SocketAddrV4)` take it as `ToSocketAddrs` (`net/lookup.rt` has the impl)? Do `TcpStream::peek`, `set_write_timeout` and `AsRawFd` exist as in Rust? | `http/src/lib.rs` |
+| Does `std::thread::Builder::new().spawn(..)` give `Err` (not abort) when refused, and does dropping its handle detach? | `http/src/lib.rs` `serve`, `agent/src/lib.rs` `listen`, `agent/src/tui.rs` |
+| Does `http::serve`'s `fn(&T, &mut Conn)` take `Server::handle`, and is `Server: Sync` (a `Tokenizer`, and a `Mutex<Engine>` whose `Engine` holds the model's CUDA buffers and the cache, has to be `Send`)? | `moter/src/serve.rs`, `server/src/lib.rs` |
+| Do byte-string patterns match a `&[u8]` (`match word { b"off" | b"none" => .. }`)? | `server/src/lib.rs` `effort_of` |
+| Does `Renderer`'s and `Parser`'s single lifetime accept a mix of `&self.tok`, the request's `tools` and a local `stops` (covariance)? Does `Parser::new(.., &[], ..)` give the empty slice a long enough lifetime? | `server/src/lib.rs`, `agent/src/lib.rs` `generate` |
+| Does `let Engine { md, cache, .. } = engine;` on a `&'e mut Engine`, then `&mut **md` and `cache.acquire(..)` annotated `&'e mut`, split the borrows as Rust's checker does? | `server/src/lib.rs` `start`, `see` |
+| Does `format!` with width and alignment (`{:>2}`, `{:<16}`, `{:08x}`, `{:05}`) pad as Rust's does? | `packs/src/lib.rs` `show`, `server/src/lib.rs` |
+| Does `std::fs::File::close` (Rattle's own method) exist as `fs/file.rt` says, and does `File::create` truncate? | `agent/src/lib.rs` `save` |
+| Does `DirEntry::file_type` give `is_symlink` for a link (so that a linked folder is walked, as Zig's `DT_LNK`)? | `packs/src/lib.rs` `walk` |
+| Does `[u8]::to_ascii_lowercase` on a `u8`, `str::is_char_boundary` and `f32::to_bits` exist? | `http`, `packs`, `agent`, `moter/src/debug.rs` |
+
+### What slices 5 and 6 assume of `//model`, `//state` and `//vision`
+
+Written against mote's model.zig, state.zig, sample.zig and vision_none.zig in Rust naming, before slice 4 existed.
+The merge has to line these up:
+
+| Item | Assumed signature | Used in |
+|---|---|---|
+| `model::Model::load` | `fn load(path: &str, ctx: Option<usize>, mtp: bool, ple: Option<&str>, fit: Fit) -> Result<Box<Model>, model::Error>` | `moter` serve, logits |
+| `Model::warm` | `fn warm(&mut self) -> Result<(), model::Error>` | serve |
+| `Model::top` | `fn top(&self, m: usize, out: &mut [Cand]) -> f32` | server `Run::next`, logits |
+| `Model::report` | `fn report(&mut self)` (or `&self`) | server `Run::log`, logits |
+| `Model::forward` | `fn forward(&mut self, st: &mut State, ids: &[u32], keep: usize, logits: bool) -> Result<(), model::Error>` | logits |
+| `Model::draft` | `fn draft(&mut self, st: &State, token: u32, ahead: usize) -> Result<u32, model::Error>` | drafts |
+| `Model` fields | `pub ctx: usize`, `pub chunk_rows: usize`, `pub file: gguf::File`, `pub hp: Hparams` with `pub dim: usize`, `pub dev: cuda::Device` (Copy), `pub ker: kernels::Kernels`, `pub images: Vec<Image>`, `pub image_pad: u32` | serve, server |
+| `model::State::new` | `fn new(md: &Model) -> Result<State, model::Error>` (Zig's `init`) | logits |
+| `model::Cand` | `#[derive(Clone, Copy)] pub struct Cand { pub id: u32, pub logit: f32 }` | server, logits |
+| `model::Image` | `pub struct Image { pub id: u32, pub gh: u32, pub gw: u32, pub rows: Vec<f32>, pub used: u64 }` | server `see` |
+| `model::Fit` | `pub struct Fit { pub conversations: usize, pub extra: usize }` | serve, logits |
+| `model::MAX_ROWS`, `model::WORKING_SET_SHARE` | `usize`, `f64` (0.8) | logits, packs |
+| `model::Error` | `Debug`, its variants named as Zig's errors (their `{:?}` is the 500's message and `error: <name>`) | server `Fault`, moter |
+| `model::sample::{Sampler, Rng, MAX_CANDS}` | `pub struct Sampler { pub temperature: f32, pub top_k: usize, pub top_p: f32, pub rng: Rng }`, `fn pick(&mut self, cands: &[Cand]) -> usize`, `Rng::new(seed: u64)` (Zig's `DefaultPrng.init`), `MAX_CANDS: usize = 64` | server, agent |
+| `state::SLOTS` | `usize` = 4, the length of `Cache::slots` | serve |
+| `state::Cache::new` | `fn new(md: &Model) -> Cache` (Zig's `init`), with `pub interval: usize` | serve, server |
+| `Cache::warm` | `fn warm(&mut self, md: &mut Model, count: usize) -> Result<(), model::Error>` | serve |
+| `Cache::acquire` | `fn acquire(&mut self, md: &mut Model, prompt: &[u32]) -> Result<&mut Slot, model::Error>` | server `start` |
+| `state::Slot` | `pub st: model::State` with `pub ids: Vec<u32>`, `pub row: usize`, `pub came: usize`, `pub made: usize` | server |
+| `Slot::prefill` | `fn prefill(&mut self, md: &mut Model, prompt: &[u32], interval: usize) -> Result<bool, model::Error>` | server `start` |
+| `Slot::next` | `fn next(&mut self, md: &mut Model, token: u32) -> Result<(), model::Error>` | server `Run::next` |
+| `vision::Tower::load` | `fn load(dev: cuda::Device, ker: &mut kernels::Kernels, path: &str, width: usize) -> Result<Tower, vision::Error>` | serve |
+| `Tower::embed` | `fn embed(&mut self, bytes: &[u8]) -> Result<Rows, vision::Error>` (or `&self`) | server `see` |
+| `vision::Rows` | `pub struct Rows { pub gh: u32, pub gw: u32, pub rows: Vec<f32> }` | server `see` |
+| `vision::Error` | `Debug`, with variants `NoVisionTower`, `OutOfMemory`, `GpuCommandFailed` (others are a bad image) | server, serve |
 
 ## Latent defects found in mote
 

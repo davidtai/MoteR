@@ -1,0 +1,18 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The OpenAI-compatible endpoints (mote's src/api.zig). tests/api.py is its test: it runs unchanged against
+# `moter <model> --no-agent` on a real pack (tests/api.sh).
+rattle_library(
+    name = "server",
+    proved = False,
+    deps = [
+        "//chat",
+        "//http",
+        "//json",
+        "//model",
+        "//state",
+        "//tokenizer",
+        "//vision",
+        "@rattle//library/std",
+    ],
+)

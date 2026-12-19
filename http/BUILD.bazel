@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Blocking HTTP/1.1 with server-sent events (mote's src/http.zig): one thread a connection, one request a
+# connection. Sockets are std's; the check for a client that left polls through //sys. tests/api.py is its test,
+# against the real server.
+rattle_library(
+    name = "http",
+    proved = False,
+    deps = [
+        "//sys",
+        "@rattle//library/std",
+    ],
+)

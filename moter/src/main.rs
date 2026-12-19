@@ -1,11 +1,12 @@
 //! MoteR: Qwen4-35B-A3B (GGUF arch `qwen4exp`) as a coding agent in the terminal, or behind an OpenAI
-//! chat-completions endpoint. Ported from mote's src/main.zig. Of its commands, this slice has `selftest`; the
-//! others come with the slices that PLAN.md lists, at the places marked below.
+//! chat-completions endpoint. Ported from mote's src/main.zig. mote's `tower` command runs the macOS vision tower,
+//! which this port leaves out.
 
+mod debug;
 mod selftest;
+mod serve;
 
 use std::fmt::Debug;
-use std::io::Write;
 
 const USAGE: &str = concat!(
     "usage: moter [model.gguf | pack] [--ctx N] [--no-mtp] [--no-vision] [--mmproj <mmproj.gguf>] [--ple <ngram.gguf>] [--no-agent [--port N]]\n",
@@ -36,10 +37,32 @@ fn main() {
     if cmd == "-h" || cmd == "--help" || cmd == "help" {
         return out(USAGE.as_bytes());
     }
-    // Slice 6 adds `models`, `dump`, `weights`, `logits` and `drafts` here. mote's `tower` runs the
-    // macOS vision tower, which this port leaves out.
+    if cmd == "models" && args.len() == 1 {
+        if let Err(e) = packs::list() {
+            fail(e);
+        }
+        return;
+    }
+    if cmd == "dump" && args.len() == 2 {
+        return debug::dump(&args[1]);
+    }
     if cmd == "selftest" && args.len() == 3 {
         return selftest::run(&args[1], &args[2]);
+    }
+    if cmd == "weights" && args.len() == 2 {
+        return debug::weights(&args[1]);
+    }
+    let drafts = cmd == "drafts";
+    if (drafts || cmd == "logits") && args.len() >= 3 {
+        let rows = if args.len() > 3 {
+            match args[3].parse::<usize>() {
+                Ok(n) => n,
+                Err(_) => bad_number(&args[3]),
+            }
+        } else {
+            1
+        };
+        return debug::logits(&args[1], &args[2], rows, drafts);
     }
 
     let mut path: Option<&str> = None;
@@ -87,34 +110,24 @@ fn main() {
         }
         i += 1;
     }
-    serve(path, if in_agent { None } else { Some(port) }, ctx, mtp, vision_on, mmproj, ple)
-}
-
-/// The model at `named`, or the one the pack search picks, as the agent's or behind the API on `port`. Slices 4 to 6
-/// write it (model, server, packs, agent).
-fn serve(
-    named: Option<&str>,
-    port: Option<u16>,
-    ctx: Option<usize>,
-    mtp: bool,
-    vision_on: bool,
-    mmproj: Option<&str>,
-    ple: Option<&str>,
-) {
-    let _ = (named, port, ctx, mtp, vision_on, mmproj, ple);
-    eprintln!("moter: the agent and the server are not ported yet; see PLAN.md");
-    std::process::exit(2);
+    serve::run(path, if in_agent { None } else { Some(port) }, ctx, mtp, vision_on, mmproj, ple)
 }
 
 /// Bytes to standard output, as they are: token text need not be UTF-8. mote's `os.out`, which also ignored a failed
-/// write.
+/// write. Unbuffered, through //sys, as the agent and the TUI write, so that all output keeps its order.
 pub fn out(bytes: &[u8]) {
-    let _ = std::io::stdout().write_all(bytes);
+    sys::out(bytes);
 }
 
 /// Ends the program as a Zig `main` that returns an error does: `error: <name>` and status 1.
 pub fn fail<E: Debug>(e: E) -> ! {
     eprintln!("error: {:?}", e);
+    std::process::exit(1);
+}
+
+/// Ends the program as a Zig `main` that returns the error named `name` does.
+pub fn fail_named(name: &str) -> ! {
+    eprintln!("error: {}", name);
     std::process::exit(1);
 }
 

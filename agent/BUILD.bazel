@@ -1,0 +1,27 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# The terminal coding agent and its TUI (mote's src/agent.zig and src/tui.zig). Its statics (the screen, the busy
+# and interrupted flags) need `const_eval`.
+rattle_library(
+    name = "agent",
+    const_eval = True,
+    proved = False,
+    deps = [
+        "//chat",
+        "//json",
+        "//model",
+        "//server",
+        "//sys",
+        "@rattle//library/std",
+    ],
+)
+
+# The four tools on real files and a real /bin/bash. The agent with a model is tests/api.sh's last case. The harness
+# is a binary above //sys's imports, so it names `cc_deps`.
+rattle_test(
+    name = "agent_test",
+    size = "small",
+    cc_deps = [],
+    crate = ":agent",
+    proved = False,
+)

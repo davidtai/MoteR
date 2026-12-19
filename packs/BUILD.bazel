@@ -1,0 +1,15 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# The pack search and download (mote's src/models.zig): unsloth's and ISTA-DASLab's GSQ-RCO packs of
+# Qwen4-35B-A3B, found under the home directory or fetched into ~/.mote/models by curl.
+rattle_library(
+    name = "packs",
+    proved = False,
+    deps = [
+        "//cuda",
+        "//gguf",
+        "//model",
+        "//sys",
+        "@rattle//library/std",
+    ],
+)
