@@ -5,7 +5,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 # against the real server.
 rattle_library(
     name = "http",
-    proved = False,
     deps = [
         "//sys",
         "@rattle//library/std",

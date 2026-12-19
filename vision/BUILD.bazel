@@ -4,7 +4,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 # src/vision.zig runs only on macOS (ImageIO and Metal kernels), so it has no port.
 rattle_library(
     name = "vision",
-    proved = False,
     deps = [
         "//cuda",
         "//kernels",
