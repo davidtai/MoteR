@@ -25,6 +25,7 @@
 mod debug;
 mod forward;
 mod program;
+mod sizes;
 mod zmath;
 pub mod sample;
 
@@ -945,10 +946,10 @@ fn alloc_scratch(dev: Device, file: &gguf::File, hp: &Hparams, r: usize, ctx: us
             widest = t.elems() as usize;
         }
     }
-    // The MTP head's input a token: an [embedding | stream] row of 2 dim for each stream. Its gemm quantizes
-    // these rows into qx, so qx holds the wider of a stream row and a head row (mote 9958d8b had streams only).
-    let head_in = hp.hc * 2 * hp.dim;
-    let qx_row = if hp.mtp { core::cmp::max(streams, head_in) } else { streams };
+    // The MTP head's input a token, which its gemm quantizes into qx: qx holds the wider of a stream row and a head
+    // row (mote 9958d8b had streams only). `sizes` states what each has to hold.
+    let head_in = sizes::head_row(hp);
+    let qx_row = sizes::qx_row(hp);
     let f = |floats: usize| dev.buffer(floats * 4);
     Ok(Scratch {
         h: f(r * streams)?,
@@ -973,7 +974,7 @@ fn alloc_scratch(dev: Device, file: &gguf::File, hp: &Hparams, r: usize, ctx: us
         route: f(r * hp.experts)?,
         pick: f(r * hp.picks * 2)?,
         xq: dev.buffer(XQ_BYTES)?,
-        qx: dev.buffer(r * (qx_row / 32) * 48)?,
+        qx: dev.buffer(kernels::quant_x_bytes(r, qx_row))?,
         qh: dev.buffer(r * hp.picks * (hp.ffn / 32) * 48)?,
         shared_gate: f(r)?,
         sh_gate: f(r * hp.shared_ffn)?,

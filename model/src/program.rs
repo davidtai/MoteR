@@ -831,6 +831,11 @@ impl<'a> Builder<'a> {
         if self.quant == Some(want) {
             return Ok(());
         }
+        // qx holds `sizes::qx_row` values a token: a program that would quantize more there is refused as it is built.
+        if out == s(Sc::Qx) && per_token * (k / 32) > crate::sizes::qx_row(&self.md.hp) / 32 {
+            eprintln!("{}: {} rows of {} values a token, past qx's {}", self.prefix, per_token, k, crate::sizes::qx_row(&self.md.hp));
+            return Err(Error::UnsupportedModel);
+        }
         let launch = self.md.ker.quant_x(k, k, self.m * per_token, half_in)?;
         self.add("quant_x", launch, &[fx(0, x), fx(1, out)]);
         self.last().rows = Some(RowScale { axis: 0, per: 16, mul: per_token * (k / 32), plus: 0 });

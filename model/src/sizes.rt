@@ -1,0 +1,31 @@
+//! The scratch sizes that launches of the chunk family depend on, with contracts that say which launches each one
+//! has to hold. A sizing that leaves a launch out fails to prove when the crate is built: mote 9958d8b's `qx`, which
+//! held the streams only, fails `qx_row`'s `head` clause.
+//!
+//! The run-time side of the same rule is the footprints: every launch of `quant_x` and `gemm_mma` is checked against
+//! the buffers it is given (`cuda::Commands::dispatch_within`), and `Builder::quantize` refuses, when it builds a
+//! program, rows wider than `qx_row` (`program.rs`).
+
+#![dialect(Rust)]
+
+use crate::Hparams;
+
+/// The MTP head's input row a token (kernels/cuda/mtp_in.cu): an [embedding | stream] row of `2 * dim` for each of
+/// the `hc` streams. `Eh` holds a chunk's of them, and `eh_proj` multiplies them.
+pub(crate) fn head_row(hp: &Hparams) -> usize
+    ensures { result ≡ hp.now.hc * 2 * hp.now.dim }
+{
+    hp.hc * 2 * hp.dim
+}
+
+/// Values a token of the rows that a chunk's integer gemms quantize into `qx` (`Builder::gemm`, `quant_x`): the
+/// widest of the normed streams (`Hn`, `hc * dim`, the widest row the trunk's gemms read) and, with the MTP head,
+/// its input rows (`head_row`), which `eh_proj` reads.
+pub(crate) fn qx_row(hp: &Hparams) -> usize
+    ensures streams { hp.now.hc * hp.now.dim ≤ result }
+    ensures head { hp.now.mtp ≡ true → hp.now.hc * 2 * hp.now.dim ≤ result }
+{
+    let streams = hp.hc * hp.dim;
+    let head_in = head_row(hp);
+    if hp.mtp && head_in > streams { head_in } else { streams }
+}
