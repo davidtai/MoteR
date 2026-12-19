@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Mutex;
 
 pub use cuda::{Launch, Macro};
+pub use footprint::quant_x_bytes;
 use cuda::{Device, Pipeline};
 use quants::GgmlType;
 

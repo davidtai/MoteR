@@ -14,22 +14,27 @@ use crate::{c, dim, fail, Commands};
 /// A launch's arguments are the device addresses of the buffers set, in the order of their indices.
 pub const MAX_ARGS: usize = 16;
 
-/// What a kernel touches (see the module's comment).
+/// What a kernel touches (see the module's comment). At a launch whose control block's row count is at most `rows`,
+/// the kernel touches at most `base[i] + per_row[i] * rows` bytes of the buffer at index `i`, provided that its grid
+/// has at most `groups[a]` blocks on each axis `a`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Footprint {
     /// The indices whose buffers the kernel takes as its parameters, in order, a bit each.
     pub uses: u32,
-    /// The bytes that it may read or write from the start of the buffer bound at each index: 0 at one it doesn't
-    /// take.
-    pub bytes: [u64; MAX_ARGS],
+    /// The bytes that it may read or write from the start of the buffer bound at each index, and how many more
+    /// for each row of the control block's count: 0 at an index it doesn't take.
+    pub base: [u64; MAX_ARGS],
+    pub per_row: [u64; MAX_ARGS],
+    /// The largest grid that the bytes hold for: `u64::MAX` on an axis whose every block is guarded.
+    pub groups: [u64; 3],
 }
 
 /// Whether each `need` is at most the `room` at its index.
-fn fits(need: &[u64; MAX_ARGS], room: &[u64; MAX_ARGS]) -> bool
+fn fits(need: &[u64], room: &[u64]) -> bool
     ensures { result ≡ true → specs.fits need.now room.now }
 {
     let mut i = 0;
-    while i < MAX_ARGS {
+    while i < need.len() {
         if need[i] > room[i] {
             return false;
         }
@@ -39,10 +44,11 @@ fn fits(need: &[u64; MAX_ARGS], room: &[u64; MAX_ARGS]) -> bool
 }
 
 impl Commands {
-    /// Launches `groups` blocks of `group` threads each, per axis, if the pipeline has a footprint, the buffers set
-    /// are the ones it takes, and each has the room it needs. Otherwise prints why and launches nothing, and the
-    /// next `wait` fails, as for a launch that the driver refuses.
-    pub fn dispatch_within(&mut self, groups: [usize; 3], group: [usize; 3]) {
+    /// Launches `groups` blocks of `group` threads each, per axis, at a control block whose row count is at most
+    /// `rows`, if the pipeline has a footprint, the buffers set are the ones it takes, the grid is within its
+    /// footprint's, and each buffer has the room it needs. Otherwise prints why and launches nothing, and the next
+    /// `wait` fails, as for a launch that the driver refuses.
+    pub fn dispatch_within(&mut self, groups: [usize; 3], group: [usize; 3], rows: u64) {
         let f = match self.footprint {
             Some(f) => f,
             None => {
@@ -56,11 +62,21 @@ impl Commands {
             self.refused();
             return;
         }
+        let grid: [u64; 3] = [groups[0] as u64, groups[1] as u64, groups[2] as u64];
+        let mut need = [0u64; MAX_ARGS];
+        for i in 0..MAX_ARGS {
+            need[i] = f.base[i] + f.per_row[i] * rows;
+        }
         // Copies, which `start_timing` can't change.
         let room = self.room;
         let (args, n) = self.args();
-        if !fits(&f.bytes, &room) {
-            eprintln!("cuda launch: a buffer is smaller than the kernel's footprint (needs {:?}, has {:?})", f.bytes, room);
+        if !fits(&grid, &f.groups) {
+            eprintln!("cuda launch: a grid of {:?} blocks, past the kernel's footprint's {:?}", grid, f.groups);
+            self.refused();
+            return;
+        }
+        if !fits(&need, &room) {
+            eprintln!("cuda launch: a buffer is smaller than the kernel's footprint (needs {:?}, has {:?})", need, room);
             self.refused();
             return;
         }
@@ -76,8 +92,11 @@ impl Commands {
                 dim(group[2]),
                 self.stream.0,
                 &args[..n],
-                &f.bytes,
+                &need,
                 &room,
+                &grid,
+                &f.groups,
+                rows,
             )
         };
         if r != 0 {

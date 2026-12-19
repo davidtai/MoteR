@@ -21,14 +21,18 @@ unsafe extern "C" {
         args: &[Dptr],
         need: &[u64; 16],
         room: &[u64; 16],
+        grid: &[u64; 3],
+        most: &[u64; 3],
+        rows: u64,
     ) -> i32;
 }
 
 impl Commands {
-    /// `groups` blocks of `group` threads each, per axis: `dispatch_within` if the pipeline has a footprint.
-    pub fn dispatch(&mut self, groups: [usize; 3], group: [usize; 3]) {
+    /// `groups` blocks of `group` threads each, per axis, at a control block whose row count is at most `rows`:
+    /// `dispatch_within` if the pipeline has a footprint.
+    pub fn dispatch(&mut self, groups: [usize; 3], group: [usize; 3], rows: u64) {
         if self.footprint.is_some() {
-            self.dispatch_within(groups, group);
+            self.dispatch_within(groups, group, rows);
             return;
         }
         self.start_timing();
@@ -46,6 +50,9 @@ impl Commands {
                 &args[..n],
                 &[0; 16],
                 &self.room,
+                &[0; 3],
+                &[0; 3],
+                rows,
             )
         };
         if r != 0 {
@@ -54,8 +61,9 @@ impl Commands {
         }
     }
 
+    /// `dispatch` of `l` with no control block.
     pub fn launch(&mut self, l: &Launch) {
         self.set_pipeline(l.pipeline);
-        self.dispatch(l.groups, l.group);
+        self.dispatch(l.groups, l.group, 0);
     }
 }

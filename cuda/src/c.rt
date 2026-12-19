@@ -100,12 +100,15 @@ unsafe extern "C" {
     pub(crate) safe fn moter_cu_func_get_attribute(value: &mut c_int, attribute: c_int, function: usize) -> c_int;
 
     /// A launch of `function` on `stream`, its parameters the device addresses `args` in order (C refuses more than
-    /// 16). `need` is the footprint of `function`'s kernel and `room` what each bound buffer has; C reads neither.
+    /// 16). `need`, `room`, `grid`, `most` and `rows` are for the conditions; C reads none of them.
     ///
-    /// The axiom about the kernel: `function` is the kernel of a `Pipeline` whose footprint says `need`, and the
-    /// buffers that `args` start are the ones it takes. A launch of it, at any grid, whose argument `i` starts a
-    /// range of `room` bytes of device memory at its index, touches only those ranges if `fits need room`.
-    /// `Commands::dispatch_within` proves `fits` at every launch.
+    /// The axiom about the kernel: `function` is the kernel of a `Pipeline` whose footprint is `f`, the buffers that
+    /// `args` start are the ones it takes, `need[i]` is `f.base[i] + f.per_row[i] * rows`, `most` is `f.groups`,
+    /// `grid` is the launch's grid, and the control block that the kernel reads has a row count of at most `rows`.
+    /// A launch whose argument `i` starts a range of `room[i]` bytes of device memory then touches only those
+    /// ranges, if `need` fits `room` and `grid` fits `most`. `Commands::dispatch_within` proves both conditions at
+    /// every launch. That the row count is at most `rows` rests on the host's write of the control block
+    /// (TRUST.md).
     pub(crate) fn moter_cu_launch(
         function: usize,
         gx: c_uint,
@@ -118,8 +121,12 @@ unsafe extern "C" {
         args: &[u64],
         need: &[u64; 16],
         room: &[u64; 16],
+        grid: &[u64; 3],
+        most: &[u64; 3],
+        rows: u64,
     ) -> c_int
-        requires { specs.fits need.now room.now };
+        requires need_fits { specs.fits need.now room.now }
+        requires grid_fits { specs.fits grid.now most.now };
 
     pub(crate) safe fn moter_nvrtc_version(major: &mut c_int, minor: &mut c_int);
     /// A program of `source` (C adds the zero byte).
