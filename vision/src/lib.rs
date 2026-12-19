@@ -4,7 +4,7 @@
 //! those of vision.zig, so the server calls one surface whichever it gets.
 //!
 //! What differs from mote:
-//! - `load` takes the device by value and the kernels by `&`, as Rust lends them, and gives a `Box<Tower>`.
+//! - `load` takes the device by value and the kernels by `&mut` (mote's `*Kernels`), and gives the tower by value.
 //! - `embed` takes no allocator: `Rows::rows` is an owned `Vec`.
 
 use cuda::Device;
@@ -32,7 +32,7 @@ pub struct Tower {
 
 impl Tower {
     /// The tower of the mmproj at `path`, for a trunk `width` wide: on this system, always `NoVisionTower`.
-    pub fn load(_dev: Device, _ker: &Kernels, _path: &str, _width: usize) -> Result<Box<Tower>, Error> {
+    pub fn load(_dev: Device, _ker: &mut Kernels, _path: &str, _width: usize) -> Result<Tower, Error> {
         Err(Error::NoVisionTower)
     }
 

@@ -17,7 +17,7 @@
 mod tests;
 
 use cuda::Buffer;
-use model::{Model, Recurrent, State, MAX_ROWS, GDN_BLOCK, SLOTS};
+use model::{Model, Recurrent, State, GDN_BLOCK, MAX_ROWS};
 
 pub use model::Error;
 
@@ -37,10 +37,10 @@ const COPY_FAR: usize = 32;
 const COPY_BUCKETS: usize = 4;
 /// The cost a draft is given on a GPU without dynamic caching (mote: Apple M1 and M2). Every GPU CUDA runs on has it.
 const OLD_GPU_COST: f32 = 0.52;
-/// Drafts a run may have: a token and its drafts fill `SLOTS` rows.
-const DRAFTS: usize = SLOTS - 1;
-/// Slots a cache keeps.
-pub const CACHE_SLOTS: usize = 4;
+/// Drafts a run may have: a token and its drafts fill `model::SLOTS` rows (copies of the recurrent state).
+const DRAFTS: usize = model::SLOTS - 1;
+/// Slots a cache keeps: conversations, not copies of the recurrent state (`model::SLOTS`).
+pub const SLOTS: usize = 4;
 
 /// A copy of the recurrent state after `pos` tokens.
 struct Mark {
@@ -167,7 +167,7 @@ impl Slot {
                 return Ok(());
             }
         }
-        let mut ids = [0u32; SLOTS];
+        let mut ids = [0u32; model::SLOTS];
         ids[0] = token;
         // The drafts come from the MTP head, or from the text where it repeats (an edit, a quote, a list): from
         // whichever makes more tokens a forward's time, the copy having no pass of the head to pay for.
@@ -337,7 +337,7 @@ fn shared_prefix(a: &[u32], b: &[u32]) -> usize {
 }
 
 pub struct Cache {
-    pub slots: [Option<Slot>; CACHE_SLOTS],
+    pub slots: [Option<Slot>; SLOTS],
     clock: u64,
     /// Tokens between periodic marks: 8,192, more where the context would take over 16 of them.
     pub interval: usize,
@@ -371,11 +371,12 @@ impl Cache {
     /// The slot to run `prompt` in, cut back to the longest stretch of the prompt it can resume from: the one sharing
     /// the longest prefix when that is over half the prompt, else the one unused longest (a side request does not
     /// evict the conversation it interrupts).
-    pub fn acquire(&mut self, md: &Model, prompt: &[u32]) -> Result<&mut Slot, Error> {
-        let mut shared = [0usize; CACHE_SLOTS];
+    pub fn acquire(&mut self, md: &mut Model, prompt: &[u32]) -> Result<&mut Slot, Error> {
+        let md: &Model = md;
+        let mut shared = [0usize; SLOTS];
         let mut best: usize = 0;
         let mut oldest: usize = 0;
-        for i in 0..CACHE_SLOTS {
+        for i in 0..SLOTS {
             shared[i] = match &self.slots[i] {
                 Some(x) => shared_prefix(&x.st.ids, prompt),
                 None => 0,

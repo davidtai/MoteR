@@ -139,7 +139,9 @@ mod layout {
     pub const BYTES: usize = (BLOCK_SIN + MAX_CHUNK_ROWS * ROPE_PAIRS) * 4;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The model's errors. `{:?}` gives the name of Zig's error, as mote's `@errorName` did: an error of a crate below is
+/// shown by its own name, not as a wrapper.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Error {
     Gguf(gguf::Error),
     Cuda(cuda::Error),
@@ -155,6 +157,26 @@ pub enum Error {
     UnknownImage,
     /// `logits`: the ids file can't be read, or holds something other than ids.
     BadIds,
+}
+
+impl std::fmt::Debug for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        match self {
+            Error::Gguf(e) => write!(f, "{:?}", e),
+            Error::Cuda(e) => write!(f, "{:?}", e),
+            Error::Kernels(kernels::Error::Cuda(e)) => write!(f, "{:?}", e),
+            Error::Kernels(e) => write!(f, "{:?}", e),
+            Error::Quants(e) => write!(f, "{:?}", e),
+            Error::UnsupportedModel => write!(f, "UnsupportedModel"),
+            Error::MissingMetadata => write!(f, "MissingMetadata"),
+            Error::BadMetadata => write!(f, "BadMetadata"),
+            Error::MissingTensor => write!(f, "MissingTensor"),
+            Error::UnsupportedGpu => write!(f, "UnsupportedGpu"),
+            Error::ContextFull => write!(f, "ContextFull"),
+            Error::UnknownImage => write!(f, "UnknownImage"),
+            Error::BadIds => write!(f, "BadIds"),
+        }
+    }
 }
 
 impl From<gguf::Error> for Error {

@@ -77,7 +77,7 @@ fn slot_reply(md: &mut Model, slot: &mut Slot) -> ([Cand; 5], Vec<u32>) {
 #[test]
 fn the_cache_resumes_and_drafted_replies_are_plain_replies() {
     let path = std::env::var("MOTE_TEST_GGUF").expect("MOTE_TEST_GGUF names the first shard of a Qwen4-35B-A3B pack");
-    let mut md = Model::load(&path, Some(4096), true, None, Fit { conversations: crate::CACHE_SLOTS, extra: 0 }).unwrap();
+    let mut md = Model::load(&path, Some(4096), true, None, Fit { conversations: crate::SLOTS, extra: 0 }).unwrap();
     assert!(md.hp.mtp, "the pack has no MTP head");
     let prompt = encode(&md, PROMPT);
     let other = encode(&md, OTHER);
@@ -86,7 +86,7 @@ fn the_cache_resumes_and_drafted_replies_are_plain_replies() {
     let mut cache = Cache::new(&md);
     let interval = cache.interval;
     let (first, reply, made) = {
-        let slot = cache.acquire(&md, &prompt).unwrap();
+        let slot = cache.acquire(&mut md, &prompt).unwrap();
         assert!(slot.st.ids.len() == 0, "a new cache held {} tokens of the prompt", slot.st.ids.len());
         while slot.prefill(&mut md, &prompt, interval).unwrap() {}
         let (first, reply) = slot_reply(&mut md, slot);
@@ -98,14 +98,14 @@ fn the_cache_resumes_and_drafted_replies_are_plain_replies() {
 
     // Another conversation, in another slot.
     {
-        let slot = cache.acquire(&md, &other).unwrap();
+        let slot = cache.acquire(&mut md, &other).unwrap();
         assert!(slot.st.ids.len() == 0, "the other prompt shares {} tokens with the first", slot.st.ids.len());
         while slot.prefill(&mut md, &other, interval).unwrap() {}
         slot_reply(&mut md, slot);
     }
 
     // The first again: its slot holds it and the reply, and resumes a token before the prompt's end.
-    let slot = cache.acquire(&md, &prompt).unwrap();
+    let slot = cache.acquire(&mut md, &prompt).unwrap();
     assert!(slot.st.ids.len() == prompt.len() - 1, "the cache resumed at {} tokens, not {}", slot.st.ids.len(), prompt.len() - 1);
     while slot.prefill(&mut md, &prompt, interval).unwrap() {}
     let (again_first, again) = slot_reply(&mut md, slot);
