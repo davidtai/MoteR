@@ -2,7 +2,7 @@
 //! ensure_ascii=False)` writes. The documents with Python's own output come from tests/fixtures/oracle.json, which
 //! tests/gen_oracle.py wrote with Python.
 
-use crate::{Error, Number, Value, number, parse, py_dumps, py_dumps_str, validate, write_string};
+use crate::{Error, Number, Value, fixed32, fixed64, number, parse, py_dumps, py_dumps_str, validate, write_string};
 
 fn dumped(text: &str) -> String {
     let v = parse(text.as_bytes()).unwrap();
@@ -52,6 +52,9 @@ fn floats_are_written_as_python_repr() {
         ("1.7976931348623157e308", "1.7976931348623157e+308"),
         ("0.0", "0.0"),
         ("-0.0", "-0.0"),
+        // Halfway between two of the fewest digits: Python takes the even one, where Rattle's `{:e}` takes the upper.
+        ("272092458081716.125", "272092458081716.12"),
+        ("843173852501080.25", "843173852501080.2"),
         // Zig reads `-0` as a float, so mote writes `-0.0` where Python writes `0`.
         ("-0", "-0.0"),
         // Past f64's range Zig kept the text, which mote wrote back (Python would write `Infinity`).
@@ -237,4 +240,39 @@ fn values_have_the_kinds_they_were_written_as() {
     assert!(items[4].as_i64() == Some(1));
     assert!(items[5].as_array().map(|a| a.len()) == Some(0));
     assert!(items[6].as_object().map(|o| o.is_empty()) == Some(true));
+}
+
+#[test]
+fn fixed_rounds_the_fewest_digits_as_zig_does() {
+    // (value, precision, what Zig 0.17.1's `{d:.N}` writes): Zig rounds the fewest digits half up, so 0.95 is 1.0
+    // where Rust's `{:.1}` writes 0.9, and an exact tie of the fewest digits goes to the even one (51.601562).
+    let singles: [(f32, usize, &str); 5] = [
+        (f32::from_bits(0x424e6800), 6, "51.601562"),
+        (1876.78125, 4, "1876.7812"),
+        (f32::from_bits(0xc0701cac), 4, "-3.7518"),
+        (-0.0, 1, "-0.0"),
+        (f32::NAN, 2, "nan"),
+    ];
+    for (x, prec, want) in singles {
+        let got = fixed32(x, prec);
+        assert!(got.as_str() == want, "fixed32({:e}, {}) gave {}, want {}", x, prec, got, want);
+    }
+    let doubles: [(f64, usize, &str); 12] = [
+        (f64::from_bits(0x42eeeeeec9ebb684), 3, "272092458081716.120"),
+        (2.5, 0, "3"),
+        (0.5, 0, "1"),
+        (0.00006, 4, "0.0001"),
+        (0.00004, 4, "0.0000"),
+        (9.99995, 4, "10.0000"),
+        (0.0, 4, "0.0000"),
+        (123.0, 0, "123"),
+        (1e-7, 6, "0.000000"),
+        (1e20, 1, "100000000000000000000.0"),
+        (0.95, 1, "1.0"),
+        (f64::NEG_INFINITY, 1, "-inf"),
+    ];
+    for (x, prec, want) in doubles {
+        let got = fixed64(x, prec);
+        assert!(got.as_str() == want, "fixed64({:e}, {}) gave {}, want {}", x, prec, got, want);
+    }
 }

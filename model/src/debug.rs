@@ -46,7 +46,7 @@ pub fn teacher_force<F: FnMut(&Line)>(md: &mut Model, ids: &[u32], rows: usize, 
         };
         let t0 = Instant::now();
         md.forward(&mut st, &ids[at..at + n], 0, false)?;
-        eprintln!("forward {} rows: {:.1} ms", n, ms_since(t0));
+        eprintln!("forward {} rows: {} ms", n, json::fixed64(ms_since(t0), 1));
         if left <= printed {
             for m in 0..n {
                 if drafts {
@@ -113,11 +113,11 @@ pub fn logits(path: &str, ids_path: &str, rows: usize, drafts: bool) -> Result<(
     };
     let t0 = Instant::now();
     let mut md = Model::load(path, Some(ids.len()), drafts, None, Fit::default())?;
-    eprintln!("load {:.0} ms", ms_since(t0));
+    eprintln!("load {} ms", json::fixed64(ms_since(t0), 0));
     teacher_force(&mut md, &ids, rows, drafts, |line| {
         let mut text = format!("{} {}", line.at, line.token);
         for i in 0..5 {
-            text.push_str(&format!(" {}:{:.4}", line.top[i].0, line.top[i].1));
+            text.push_str(&format!(" {}:{}", line.top[i].0, json::fixed32(line.top[i].1, 4)));
         }
         println!("{}", text);
     })?;

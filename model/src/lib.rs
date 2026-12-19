@@ -25,6 +25,7 @@
 mod debug;
 mod forward;
 mod program;
+mod zmath;
 pub mod sample;
 
 #[cfg(test)]
@@ -1077,7 +1078,7 @@ impl Model {
         let slots = if dev.recommended_max_working_set_size() >= SLOTS_MEMORY { SLOTS } else { FEW_SLOTS };
         let mut inv_freq = [0f32; ROPE_PAIRS];
         for i in 0..ROPE_PAIRS {
-            inv_freq[i] = 1.0 / (hp.theta as f32).powf((2 * i) as f32 / hp.rope as f32);
+            inv_freq[i] = 1.0 / zmath::pow(hp.theta as f32, (2 * i) as f32 / hp.rope as f32);
         }
         let windows = wrap_shards(dev, &file, &hp)?;
         let (params, param_at) = load_params(dev, &file)?;
@@ -1257,7 +1258,7 @@ impl Model {
         }
         let mut total: f64 = 0.0;
         for c in 0..chunks {
-            total += ((stats[2 * c] - best) as f64).exp() * stats[2 * c + 1] as f64;
+            total += zmath::exp64((stats[2 * c] - best) as f64) * stats[2 * c + 1] as f64;
         }
         let cap = out.len();
         let mut n: usize = 0;
@@ -1300,7 +1301,7 @@ impl Model {
                 first = upto;
             }
         }
-        best + total.ln() as f32
+        best + zmath::log64(total) as f32
     }
 
     /// MOTE_PROFILE: prints where the GPU time of the forwards since the last report went, slowest launch first.
@@ -1322,14 +1323,20 @@ impl Model {
                 total += t.1.seconds;
             }
             let p = Program::from_index(i);
-            eprintln!("forwards ({} {}): {:.0}, {:.3} ms of GPU each", p.name(), p.rows(self.chunk_rows), forwards, total * 1000.0 / forwards);
+            eprintln!(
+                "forwards ({} {}): {}, {} ms of GPU each",
+                p.name(),
+                p.rows(self.chunk_rows),
+                json::fixed64(forwards, 0),
+                json::fixed64(total * 1000.0 / forwards, 3)
+            );
             for t in table.iter() {
                 eprintln!(
-                    "  {:<28} {:>5.1} calls {:>7.3} ms {:>5.1}%",
+                    "  {:<28} {:>5} calls {:>7} ms {:>5}%",
                     t.0,
-                    t.1.calls as f64 / forwards,
-                    t.1.seconds * 1000.0 / forwards,
-                    t.1.seconds * 100.0 / total
+                    json::fixed64(t.1.calls as f64 / forwards, 1),
+                    json::fixed64(t.1.seconds * 1000.0 / forwards, 3),
+                    json::fixed64(t.1.seconds * 100.0 / total, 1)
                 );
             }
             table.clear();

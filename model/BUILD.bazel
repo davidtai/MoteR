@@ -10,6 +10,7 @@ rattle_library(
     deps = [
         "//cuda",
         "//gguf",
+        "//json",
         "//kernels",
         "//quants",
         "//sys",

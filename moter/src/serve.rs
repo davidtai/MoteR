@@ -76,11 +76,11 @@ pub fn run(
     line.extend_from_slice(&server.model_name);
     line.extend_from_slice(
         format!(
-            " on http://127.0.0.1:{}/v1 ({} token context, {}, loaded in {:.1} s)\n",
+            " on http://127.0.0.1:{}/v1 ({} token context, {}, loaded in {} s)\n",
             on,
             server.ctx,
             if server.engine.lock().unwrap().tower.is_none() { "text only" } else { "text and images" },
-            t0.elapsed().as_secs_f64()
+            json::fixed64(t0.elapsed().as_secs_f64(), 1)
         )
         .as_bytes(),
     );

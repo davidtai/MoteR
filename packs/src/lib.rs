@@ -506,7 +506,7 @@ fn fetch(home: &str, pack: &Pack) -> String {
         if size(&file.path) == Some(file.bytes) {
             continue;
         }
-        sys::out(format!("\n{}, {:.1} GB\n", file.name, file.bytes as f64 / (1u64 << 30) as f64).as_bytes());
+        sys::out(format!("\n{}, {} GB\n", file.name, json::fixed64(file.bytes as f64 / (1u64 << 30) as f64, 1)).as_bytes());
         if let Some(n) = size(&file.part) {
             if n > file.bytes {
                 let _ = std::fs::remove_file(&file.part);

@@ -422,7 +422,7 @@ impl Server {
         let text = &self.tok.tokens()[c.id as usize];
         out.extend_from_slice(b"\"token\":");
         write_string(out, text);
-        out.extend_from_slice(format!(",\"logprob\":{:.6},\"bytes\":[", c.logit - lse).as_bytes());
+        out.extend_from_slice(format!(",\"logprob\":{},\"bytes\":[", json::fixed32(c.logit - lse, 6)).as_bytes());
         for (i, b) in text.iter().enumerate() {
             if i > 0 {
                 out.push(b',');
@@ -507,12 +507,12 @@ impl<'e> Run<'e> {
     /// A line to stderr: what ran, and how fast.
     pub fn log(&mut self) {
         eprint!(
-            "{} prompt tokens ({} cached) at {:.0} tok/s, {} generated at {:.1} tok/s, {} of {} drafts came\n",
+            "{} prompt tokens ({} cached) at {} tok/s, {} generated at {} tok/s, {} of {} drafts came\n",
             self.prompt,
             self.cached,
-            self.prefill_rate,
+            json::fixed64(self.prefill_rate, 0),
             self.made,
-            self.speed(),
+            json::fixed64(self.speed(), 1),
             self.slot.came - self.drafts[0],
             self.slot.made - self.drafts[1]
         );

@@ -263,9 +263,11 @@ impl<'a> Agent<'a> {
         let k = self.tokens as f64 / 1000.0;
         let ctx = self.server.ctx / 1000;
         let mut text: Vec<u8> = self.pack.clone();
-        text.extend_from_slice(format!(" · {:.1}k of {}k tokens", k, ctx).as_bytes());
+        text.extend_from_slice(format!(" · {}k of {}k tokens", json::fixed64(k, 1), ctx).as_bytes());
         if self.speed != 0.0 {
-            text.extend_from_slice(format!(" · prefill {:.0} tok/s · {:.1} tok/s", self.prefill, self.speed).as_bytes());
+            text.extend_from_slice(
+                format!(" · prefill {} tok/s · {} tok/s", json::fixed64(self.prefill, 0), json::fixed64(self.speed, 1)).as_bytes(),
+            );
         }
         if text.len() > 192 {
             return self.pack.clone();
@@ -428,10 +430,10 @@ impl<'a> Agent<'a> {
         tui::status(&self.label());
         sys::out(
             format!(
-                "{}compacted: {:.1}k tokens to {:.1}k{}\n",
+                "{}compacted: {}k tokens to {}k{}\n",
                 self.dim,
-                before as f64 / 1000.0,
-                self.tokens as f64 / 1000.0,
+                json::fixed64(before as f64 / 1000.0, 1),
+                json::fixed64(self.tokens as f64 / 1000.0, 1),
                 self.plain
             )
             .as_bytes(),

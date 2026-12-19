@@ -192,7 +192,7 @@ pub fn logits(path: &str, ids_path: &str, rows: usize, drafts: bool) {
         Ok(st) => st,
         Err(e) => fail(e),
     };
-    eprint!("load {:.0} ms\n", ms_since(t0));
+    eprint!("load {} ms\n", json::fixed64(ms_since(t0), 0));
     let chunks = rows > model::MAX_ROWS;
     let printed = if chunks && ids.len() > 32 { 32 } else { ids.len() };
     let mut at = 0;
@@ -218,7 +218,7 @@ pub fn logits(path: &str, ids_path: &str, rows: usize, drafts: bool) {
         if let Err(e) = md.forward(&mut st, &ids[at..at + n], 0, false) {
             fail(e);
         }
-        eprint!("forward {} rows: {:.1} ms\n", n, ms_since(t0));
+        eprint!("forward {} rows: {} ms\n", n, json::fixed64(ms_since(t0), 1));
         if left <= printed {
             for m in 0..n {
                 if drafts {
@@ -233,7 +233,7 @@ pub fn logits(path: &str, ids_path: &str, rows: usize, drafts: bool) {
                 let lse = md.top(if drafts { 0 } else { m }, &mut cands);
                 let mut line = format!("{} {}", at + m, ids[at + m]);
                 for c in &cands {
-                    line.push_str(&format!(" {}:{:.4}", c.id, c.logit - lse));
+                    line.push_str(&format!(" {}:{}", c.id, json::fixed32(c.logit - lse, 4)));
                 }
                 line.push('\n');
                 out(line.as_bytes());

@@ -10,9 +10,13 @@
 //! - `py_dumps` is mote's `chat.pyDumps`: Python's `json.dumps(v, ensure_ascii=False)`, which the chat template
 //!   needs byte for byte. Floats are written as Python's `repr` writes them.
 //! - `write_string` is mote's `http.jsonString`, for the API's and the agent's own output.
+//! - `fixed32` and `fixed64` are Zig's `{d:.N}` of a float, for every float that mote printed with a precision.
 
+mod fixed;
 #[cfg(test)]
 mod tests;
+
+pub use fixed::{fixed32, fixed64};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
@@ -741,29 +745,13 @@ pub fn py_dumps_str(s: &[u8], out: &mut Vec<u8>) {
 }
 
 /// Python's float repr: the fewest digits that read back as `f`, in fixed notation for exponents in [-4, 16), else
-/// as `d.ddde±XX`. `f` is finite. mote's `chat.pyFloat`, which started from Zig's `{e}`, as this starts from `{:e}`.
+/// as `d.ddde±XX`. `f` is finite. mote's `chat.pyFloat`, which started from Zig's `{e}`, as this starts from
+/// `shortest64` (ties to the even digit, as Zig's and Python's).
 fn py_float(f: f64, out: &mut Vec<u8>) {
-    let sci = format!("{:e}", f.abs()); // d[.ddd]e[-]x
-    let bytes = sci.as_bytes();
-    let mut e_at = 0;
-    while e_at < bytes.len() && bytes[e_at] != b'e' {
-        e_at += 1;
-    }
-    let exp: i32 = match sci[e_at + 1..].parse::<i32>() {
-        Ok(exp) => exp,
-        Err(_) => 0, // `{:e}` always writes a decimal exponent
-    };
-    let mut digits: Vec<u8> = Vec::with_capacity(e_at);
-    for &c in &bytes[..e_at] {
-        if c != b'.' {
-            digits.push(c);
-        }
-    }
-    // The fewest digits never end in a zero, but for 0 itself. Zig's `{e}` and Rust's `{:e}` both write it so; this
-    // only keeps the layout below right if a formatter wrote `1.0e2`.
-    while digits.len() > 1 && digits[digits.len() - 1] == b'0' {
-        digits.pop();
-    }
+    let (mantissa, last) = fixed::shortest64(f.abs());
+    let digits: Vec<u8> = mantissa.to_string().into_bytes();
+    // The power of ten of the first digit.
+    let exp: i32 = last + digits.len() as i32 - 1;
     let n = digits.len();
     if f.is_sign_negative() {
         out.push(b'-');

@@ -79,7 +79,7 @@ impl Sampler {
         let mut weight = [0f32; MAX_CANDS];
         let mut total: f32 = 0.0;
         for i in 0..n {
-            weight[i] = ((cands[i].logit - cands[0].logit) / self.temperature).exp();
+            weight[i] = crate::zmath::exp((cands[i].logit - cands[0].logit) / self.temperature);
             total += weight[i];
         }
         // top-p: the fewest candidates holding that share of the mass.

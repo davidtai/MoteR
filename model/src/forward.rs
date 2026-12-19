@@ -4,6 +4,7 @@
 use cuda::{Buffer, Commands};
 
 use crate::layout;
+use crate::zmath;
 use crate::program::{Program, Src, When};
 use crate::{is_image, plain, Cand, Error, Hparams, Model, Pos, State, Timing, CHUNK, EARLY_STEPS, MAX_ROWS, NAX_SMALL_CHUNK_ROWS, QSA_SCORE_BLOCKS, QSA_SCORE_SGS, ROPE_PAIRS, SMALL_CHUNK_ROWS};
 
@@ -15,8 +16,8 @@ const COPY_THREADS: usize = 16;
 fn angles(f: &mut [f32], cos: usize, sin: usize, inv_freq: &[f32; ROPE_PAIRS], at: Pos) {
     for i in 0..ROPE_PAIRS {
         let a = at[i % 3] as f32;
-        f[cos + i] = (a * inv_freq[i]).cos();
-        f[sin + i] = (a * inv_freq[i]).sin();
+        f[cos + i] = zmath::cos(a * inv_freq[i]);
+        f[sin + i] = zmath::sin(a * inv_freq[i]);
     }
 }
 
