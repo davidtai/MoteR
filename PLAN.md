@@ -5,7 +5,9 @@ MoteR is the Rattle port of mote. Its binary is `moter`. "mote" in this reposito
 > **Status (2026-12-19):** `bazel build //...` passes on the test box (x86-64 Linux, RTX PRO 6000 Blackwell, CUDA 13.2,
 > Rattle `3237c149`), and `moter` serves Qwen4-35B-A3B Q8_0 with and without MTP. Its replies at temperature 0 are
 > byte-identical to mote's (mote with the MTP qx fix), and so are the lines of `moter logits` and `moter drafts`.
-> See "Results on the test box" below for every test.
+> See "Results on the test box" below for every test. Proofs are on for `//quants`, `//json`, `//sys`, `//gguf`,
+> `//tokenizer`, `//chat`, `//http`, `//cuda` (but its module `unstated`), `//kernels`, `//vision` and the fixtures;
+> `TRUST.md` says what is proved, what is an axiom and what is trusted. See "Proofs on the test box".
 
 ## Goal
 
@@ -17,8 +19,9 @@ Port mote to Rattle. mote is a Zig inference engine and coding agent for Qwen4-3
   `../rattle`, beside this repository.
 - **Target:** Rattle builds only for x86-64 Linux. So this port is mote's Linux build with CUDA. The Metal backend
   (`src/metal.zig`, `kernels/*.metal`) and the macOS vision tower (`src/vision.zig`) are out of scope.
-- **Dialect:** the code starts in Rattle's Rust dialect, as `.rs` files, with `proved = False` in every Bazel rule.
-  Proofs come later. To add contracts to a file, rename it to `.rt` and give it `#![dialect(Rust)]`.
+- **Dialect:** the code is in Rattle's Rust dialect, as `.rs` files. A file with contracts is `.rt` with
+  `#![dialect(Rust)]` (`sys/src/c.rt`, `cuda/src/c.rt`, `cuda/src/launch.rt`). The crates that `TRUST.md` lists as
+  unproved still have `proved = False`.
 
 ## Build and test on a box
 
@@ -92,14 +95,14 @@ place that uses it:
 
 | Crate | Depends on | Holds |
 |---|---|---|
-| `//sys` | std | The only `unsafe extern "C"` imports: `mmap`/`munmap`, `dlopen`/`dlsym` (`sys::Library`), `posix_spawn` and its attributes and file actions, `pipe2`/`waitpid`/`kill`/`poll`/`_exit`, `tcgetattr`/`tcsetattr`/`ioctl`. Safe wrappers only. |
+| `//sys` | std | libc's imports, each with its contract, in `src/c.rt`: `read`/`write`/`poll`/`isatty`, `waitpid`/`kill`/`_exit`, `tcgetattr`/`tcsetattr`/`ioctl`, and the C of `c/sys.c` for the mapping (`moter_map`, `moter_view`, `moter_unmap`), `statvfs` and `posix_spawn` with its vectors. Safe wrappers only. |
 | `//quants` | std | `GgmlType`, block geometry, the CPU reference dequant, the IQ tables. |
 | `//gguf` | quants, sys | The mapped GGUF reader. |
 | `//tokenizer` | gguf | The Qwen4 BPE tokenizer and its Unicode classes. |
 | `//json` | std | Zig's std.json reader as mote used it (keys in document order, every number kept as its text), `validate`, Python's `json.dumps` (`py_dumps`, mote's `chat.pyDumps`), and `write_string` (mote's `http.jsonString`, which `//http`, `//server` and `//agent` take from here). |
 | `//chat` | tokenizer, json | The Qwen4 chat renderer and the reply parser. |
-| `//cuda` | sys | The CUDA driver API and NVRTC through `dlopen`, behind the surface that `gpu.zig` gives. `cuda::Launch` is here, so that `Commands::launch` can take it. |
-| `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes. The package also holds mote's CUDA kernel sources (`:sources`). |
+| `//cuda` | std | The CUDA driver API and NVRTC through `dlopen` in `c/cuda.c`, each call an import with its contract in `src/c.rt`, behind the surface that `gpu.zig` gives. `cuda::Launch` and `cuda::Footprint` are here. `Commands::dispatch_within` launches a kernel with a footprint only if its buffers have the room (proved); `unstated.rs` (unproved) launches the others. |
+| `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes, and the kernels' footprints (`src/footprint.rs`). The package also holds mote's CUDA kernel sources (`:sources`). |
 | `//model` | gguf, quants, cuda, kernels, sys | The Qwen4 trunk, the forward as data, the MTP head's drafts, CPU sampling, teacher forcing (`moter logits`, `moter drafts`). |
 | `//state` | model, cuda | Conversation slots, the prefix cache, the drafted decode. |
 | `//vision` | cuda, kernels | mote's `vision_none.zig`: no tower on Linux, so a request with an image is told so. |
@@ -118,7 +121,7 @@ place that uses it:
 | Kernel sources beside the executable | `kernels.zig` | No change: `//kernels` reads `kernels/cuda/*`, `kernels/blocks/*.h`, `kernels/tables/*.h` and `kernels/quant_types.h` at run time, as mote does (`MOTE_KERNELS` overrides the folder, else `kernels/` beside the executable). NVRTC compiles them. They are mote's files, unchanged, at mote's paths. `//kernels:sources` lists them, for the binary's package. `rattle_test` takes no `data`, so the test gets the folder by `--test_env=MOTE_KERNELS`. No genrule: the files are read by path, as mote reads them, and NVRTC resolves nothing itself, since `//kernels` inlines every `#include "..."`. |
 | Tables generated into `.zig` | `iq_tables.zig`, `unicode_tables.zig` | Converted line by line into `.rs` constants. |
 | `std.posix.mmap` | `gguf.zig` | `sys::Mapping`, over libc `mmap` (`os::linux` has no `mmap`). |
-| `dlopen`, `dlsym` | `cuda.zig` | Imports in `//sys` (`sys::Library`). `//cuda` turns each address into an `unsafe extern "C" fn` of the function's type by `core::mem::transmute`, which in an unproved build checks only that the two sizes are equal (`library/core/src/mem/bytes.rt`). A call through such a pointer is a crossing of role `CallOfPointer` (`compiler/backend/abi/ffi/foreign/src/crossing.rt`), which calls C's convention. So no C file is needed. If the box refuses the `transmute`, the fallback is a small C file in `//cuda`'s `cc_deps` that holds the function table and exports one wrapper a function. |
+| `dlopen`, `dlsym` | `cuda.zig` | `cuda/c/cuda.c` holds the function table and exports one wrapper a function, which `//cuda` imports with a contract. The first build called through `transmute`d `extern "C" fn` pointers instead, which a proved crate can't do (FFI README, "What is proved"). |
 | `comptime` reflection over a struct's fields | `cuda.zig` `openLibrary` | One `transmute(symbol(..)?)` line a function in `Driver::open` and `Nvrtc::open`. |
 | `std.hash.Wyhash` | `cuda.zig` cache key | FNV-1a with 128 bits over the same inputs (source with macros, arch flag, NVRTC version). The cubins go to `~/.cache/moter`, apart from mote's `~/.cache/mote`, whose names come from the other hash. |
 | Buffers copied by value, freed by `deinit` | `cuda.zig` | `cuda::Buffer` owns its memory and frees it on drop, after it makes its context current. Launches take `&Buffer`. As in mote, a buffer is dropped only after its last launch has finished. |
@@ -263,6 +266,28 @@ What the first build changed:
 
 No Rattle compiler bug came up.
 
+## Proofs on the test box
+
+2026-12-19, branch `proofs` (from `754dabb`), on the test box as above. Every GPU step held an exclusive GPU lock;
+nvidia-smi showed no other compute process before each. Logs: `logs/proofs-1` (builds, CPU tests),
+`proofs-gpu1` and `proofs-gpu2` (GPU tests), `proofs-qx` (the `qx` demonstration), `proofs-dev` (proof iteration
+and the timing profile).
+
+| Step | Result |
+|---|---|
+| `bazel build //...` with proofs on for the eleven crates and the fixtures | Pass. Each crate's theorem checks in 0.9 to 2.5 s |
+| A broken `poll` count (`sys`) and a broken `fits` check (`cuda`) | Refused by the build, as they should be |
+| `//quants:quants_test`, `//json:json_test`, `//agent:agent_test` | 19 of 19, 13 of 13, 6 of 6 |
+| `//tokenizer:tokenizer_test`, `//chat:chat_test` (verdicts, axioms of `sys`) | 1 of 1, 6 of 6 |
+| `//kernels:kernels_test` (verdict, axioms of `cuda`; the dequant launches go through `dispatch_within`) | 22 of 22 |
+| `moter selftest` | 23 texts, 31 chat cases, 0 failed |
+| `//model:model_test` | 4 of 5, the same check as before fails with the same value (MTP head 1 vs 4096 rows: median 0.0603) |
+| `//state:state_test` | 1 of 1 |
+| `tests/api.sh` (`api.py`) | 45 of 46, the same failure as before ("a seed is reproducible") |
+| The agent with piped stdin | Pass (`proofs-gpu2`; in `proofs-gpu1` it started before api.sh's servers had freed the card: OutOfMemory) |
+| Greedy p01, p14, p21 (temperature 0, seed 1234, 1,024 tokens), MTP on and off | Byte-identical to the unproved `moter`'s (`logs/build-greedy`): one sha256 per prompt over the 4 arms |
+| mote 9958d8b's `qx` sizing, MTP on | The footprint check refuses the head's `quant_x` launch (needs 201,326,592 bytes of `qx`, has 100,663,296). The boot then ends in CUDA 700 from `gemm_mma`, which has no footprint (`TRUST.md`) |
+
 ## Slices
 
 1. **Done:** the Bazel module, `//sys` (mapping), `//quants`, `//gguf`, `//tokenizer`, the fixture crates and their
@@ -280,8 +305,11 @@ No Rattle compiler bug came up.
    agent as default, `models`, `dump`, `weights`, `logits`, `drafts`). mote's `tower` command runs the macOS vision
    tower, so the port has none. Next on a box: `bazel test //agent:agent_test`, the agent case of `tests/api.sh`,
    and a TUI session by hand (keys, paste, resize, Ctrl-C during a reply and at the prompt).
-7. Proofs: rename the files to `.rt`, start with `//quants` and `//tokenizer`, and remove `proved = False` one
-   crate at a time.
+7. **Proofs, in progress:** on for every crate but `//model`, `//state`, `//server`, `//packs`, `//agent` and
+   `//moter` (`TRUST.md`). Next, once `fix/checks` has merged: proofs on for `//model`, `//state` and `//server`,
+   then the crates above them; footprints for the kernels that `//model` builds, with the bounds on the control
+   block that they need; and a contract in `//model` that its scratch sizes cover each launch's footprint, so that
+   the `qx` sizing would fail to prove.
 
 Slices 2 and 3 do not overlap and can run in parallel. Slice 4 needs 3. Slices 5 and 6 were written beside 4, against
 the API that the table below assumes, and build only once 4 has merged.
