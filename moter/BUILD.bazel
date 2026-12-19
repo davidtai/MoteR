@@ -1,16 +1,33 @@
 load("@rattle//bazel:rules.bzl", "rattle_binary")
 
-# The `moter` binary (mote's src/main.zig). //sys's libc imports reach it through //gguf, so it names `cc_deps`.
+# The `moter` binary (mote's src/main.zig): the agent by default, `--no-agent` for the API, and `models`, `dump`,
+# `selftest`, `weights`, `logits` and `drafts`. //sys's and //cuda's foreign calls reach it, so it names `cc_deps`.
+# NVRTC and the CUDA driver run on the foreign stack, which gets 2 MiB here in place of Rattle's default 100 KiB, as
+# in //kernels:kernels_test. The kernel sources are read at run time from MOTE_KERNELS, or from kernels/ beside the
+# executable:
+#   MOTE_KERNELS=$PWD/kernels bazel run //moter -- /path/to/pack-00001-of-0000N.gguf --no-agent
 #   bazel run //moter -- selftest /path/to/pack-00001-of-0000N.gguf $PWD/tests/fixtures/oracle.json
 rattle_binary(
     name = "moter",
     cc_deps = [],
+    foreign_stack = 2 << 20,
     proved = False,
     deps = [
+        "//agent",
         "//chat",
+        "//cuda",
         "//gguf",
+        "//http",
         "//json",
+        "//kernels",
+        "//model",
+        "//packs",
+        "//quants",
+        "//server",
+        "//state",
+        "//sys",
         "//tokenizer",
+        "//vision",
         "@rattle//library/std",
     ],
 )
