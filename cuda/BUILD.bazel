@@ -9,14 +9,12 @@ cc_library(
 )
 
 # The CUDA driver API and NVRTC, opened with dlopen at run time (mote's src/cuda.zig and src/gpu.zig). Every import
-# is in src/c.rt with its contract, which is an axiom of each program above this crate (TRUST.md). `unstated` (the
-# launch of a kernel with no stated footprint, for //model) is unproved: see its head comment. The `static` mutex
-# that holds the device needs `const_eval`.
+# is in src/c.rt with its contract, which is an axiom of each program above this crate (TRUST.md). The `static`
+# mutex that holds the device needs `const_eval`.
 rattle_library(
     name = "cuda",
     cc_deps = [":cuda_c"],
     const_eval = True,
-    unproved = ["unstated"],
     deps = [
         "@rattle//library/std",
     ],

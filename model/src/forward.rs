@@ -357,8 +357,9 @@ impl Model {
                     cmds.barrier();
                 }
                 wait = false;
-                // Each control block of this run has at most `n` rows: the trunk's has `n`, the head's fewer.
-                cmds.dispatch(groups, step.launch.group, n as u64);
+                // Each control block of this run has at most `n` rows, its last position at most `pos + n - 1`: the
+                // trunk's has `n` from `pos`, the head's fewer, ending no later.
+                cmds.dispatch(groups, step.launch.group, n as u64, (pos + n - 1) as u64);
                 if profiling {
                     cmds.commit();
                     cmds.wait()?;

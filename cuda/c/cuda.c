@@ -359,15 +359,22 @@ CUresult moter_cu_func_get_attribute(int *value, int attribute, uintptr_t functi
 }
 
 // A launch of `function` on the stream, its parameters the device addresses `args`, in order. `need`, `room`,
-// `grid`, `most` and `rows` are for the axiom's conditions, which Rattle proves (cuda/src/launch.rt).
+// `grid`, `most`, `threads`, `block`, `least`, `last`, `last_most` and `rows` are for the axiom's conditions, which Rattle proves (cuda/src/launch.rt).
 CUresult moter_cu_launch(uintptr_t function, unsigned gx, unsigned gy, unsigned gz, unsigned bx, unsigned by,
                          unsigned bz, uintptr_t stream, const CUdeviceptr *args, size_t count, const uint64_t *need,
-                         const uint64_t *room, const uint64_t *grid, const uint64_t *most, uint64_t rows) {
+                         const uint64_t *room, const uint64_t *grid, const uint64_t *most,
+                         const uint64_t *threads, const uint64_t *block, const uint64_t *least,
+                         const uint64_t *last, const uint64_t *last_most, uint64_t rows) {
     (void)need;
     (void)room;
     (void)grid;
     (void)most;
+    (void)threads;
+    (void)block;
+    (void)least;
+    (void)last_most;
     (void)rows;
+    (void)last;
     void *params[16];
     if (count > 16) return REFUSED;
     for (size_t i = 0; i < count; i++) params[i] = (void *)&args[i];

@@ -9,11 +9,12 @@ load("@rattle//bazel:rules.bzl", "rattle_binary")
 #   bazel run //moter -- selftest /path/to/pack-00001-of-0000N.gguf $PWD/tests/fixtures/oracle.json
 rattle_binary(
     name = "moter",
+    axioms = [
+        "cuda",
+        "sys",
+    ],
     cc_deps = [],
     foreign_stack = 2 << 20,
-    # No verdict yet: the binary needs cuda's module `unstated` (TRUST.md, "Not proved"). Every crate below it is
-    # proved.
-    proved = False,
     deps = [
         "//agent",
         "//chat",

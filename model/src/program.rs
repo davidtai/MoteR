@@ -375,6 +375,7 @@ impl<'a> Builder<'a> {
             hc: hp.hc,
             low: hp.low,
             picks: if o.picks { hp.picks } else { 0 },
+            experts: if o.picks { hp.experts } else { 0 },
             own_rows: o.own_rows,
             pair: o.pair.is_some(),
             ..Mat::new(wt.ty, wt.k, n)
@@ -599,7 +600,6 @@ impl<'a> Builder<'a> {
                 sc(3, Sc::GdnOut),
                 fx(4, ctl),
                 Bind { index: 5, src: Src::Fixed(s(Sc::KeptGdn)), off: state },
-                sc(6, Sc::GdnWork),
             ])?;
             let norm = self.param(2, "ssm_norm.weight")?;
             self.kernel("gdn_gate", &macros, [hp.nv, 0, 1], [hp.dk, 1, 1], &[sc(0, Sc::GdnOut), sc(1, Sc::Qkvz), norm, fx(3, ctl), sc(4, Sc::Ah)])?;
@@ -857,7 +857,7 @@ impl<'a> Builder<'a> {
         binds.push(sc(4, Sc::Pick));
         binds.push(sc(5, Sc::Order));
         binds.push(sc(6, Sc::Runs));
-        let launch = self.md.ker.moe_gather(wt.ty, wt.k, wt.rows / experts, experts, act, up.is_some(), self.tile, xt)?;
+        let launch = self.md.ker.moe_gather(wt.ty, wt.k, wt.rows / experts, experts, picks, act, up.is_some(), self.tile, xt)?;
         self.add(&wt.leaf, launch, &binds);
         // An expert's last tile may be short: at most one more tile an expert than the pairs fill.
         let tile = self.tile;
@@ -892,7 +892,8 @@ impl<'a> Builder<'a> {
         ];
         self.kernel("ple_gate", &macros, [hp.hc, 0, 1], [WIDE, 1, 1], &gate)?;
         let conv = [sc(0, Sc::H), sc(1, Sc::Gv), sc(2, Sc::Gn), sl(3, Part::Hist, 0), self.param(4, "ple_conv1d.weight")?, fx(5, ctl)];
-        self.kernel("ple_conv", &macros, [(hp.hc * hp.dim + 63) / 64, 0, 1], [64, 1, 1], &conv)?;
+        // ple_conv reads slot `cur` of the history, at most SLOTS - 1: for its footprint (kernels/src/footprint.rs).
+        self.kernel("ple_conv", &keep, [(hp.hc * hp.dim + 63) / 64, 0, 1], [64, 1, 1], &conv)?;
         self.kernel("ple_keep", &keep, [(hp.hc * hp.dim + 63) / 64, 1, 1], [64, 1, 1], &[sc(0, Sc::Gn), sl(1, Part::Hist, 0), fx(2, ctl), sc(3, Sc::KeptHist)])
     }
 
@@ -916,7 +917,9 @@ impl<'a> Builder<'a> {
     /// forward's tokens and only the block's history takes them: the streams of the token before a forward's first
     /// are in the state, where the last token's then go. A draft is one row and runs the whole block to logits, off
     /// the streams at `before`.
-    fn head(&mut self, drafting: bool, before: Bind) -> Result<(), Error> {
+    /// `before_slots`: the slots of `before` that the control block's `cur` may name (a chain's `before` is `H`, read
+    /// at slot 0).
+    fn head(&mut self, drafting: bool, before: Bind, before_slots: usize) -> Result<(), Error> {
         let md = self.md;
         let hp = &md.hp;
         let ctl = self.ctl;
@@ -937,7 +940,7 @@ impl<'a> Builder<'a> {
         ];
         self.kernel(
             "mtp_in",
-            &[mac("DIM", hp.dim), mac("HC", hp.hc), flag("HALF", self.m > MAX_ROWS), flag("DRAFT", drafting), slot],
+            &[mac("DIM", hp.dim), mac("HC", hp.hc), flag("HALF", self.m > MAX_ROWS), flag("DRAFT", drafting), slot, mac("SLOTS", before_slots)],
             [1, 0, 1],
             [WIDE, 1, 1],
             &mtp_in,
@@ -1024,7 +1027,8 @@ impl Model {
         if which == Program::Draft || which == Program::Chain {
             b.ctl = Buf::HeadCtl;
             b.prefix = format!("blk.{}.", hp.layers);
-            b.head(true, if which == Program::Draft { sl(2, Part::Hist, last) } else { sc(2, Sc::H) })?;
+            let (before, before_slots) = if which == Program::Draft { (sl(2, Part::Hist, last), b.slots) } else { (sc(2, Sc::H), 1) };
+            b.head(true, before, before_slots)?;
             let mut steps = b.steps;
             mark_waits(&mut steps);
             return Ok(steps);
@@ -1061,7 +1065,8 @@ impl Model {
             b.ctl = Buf::HeadCtl;
             b.prefix = format!("blk.{}.", hp.layers);
             let head_from = b.steps.len();
-            b.head(false, sl(2, Part::Hist, last))?;
+            let slots = b.slots;
+            b.head(false, sl(2, Part::Hist, last), slots)?;
             hoist(&mut b.steps, head_from);
         }
         let mut steps = b.steps;

@@ -24,7 +24,10 @@ extern "C" __global__ void moe_route(const float *logits, Pick *pick, const floa
     __shared__ uint sg_id[8 * PICKS];
     __shared__ float part[8];
 
-    float v = l[tid];
+    // A NaN logit counts as -inf (fmaxf gives the other operand), so that every round has a winner and every id below
+    // is a lane's own `tid` < N: the range that moe_sort, moe_gather, moe_mma and matvec index by (MoteR's change;
+    // mote read `l[tid]`, which is the same for every logit that isn't a NaN).
+    float v = fmaxf(l[tid], NEG_INF);
     for (uint k = 0; k < PICKS; k++) {
         const float mx = warp_max(v);
         const uint win = __reduce_min_sync(FULL_MASK, v == mx ? lane : 32u);

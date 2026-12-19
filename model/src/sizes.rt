@@ -3,7 +3,7 @@
 //! held the streams only, fails `qx_row`'s `head` clause.
 //!
 //! The run-time side of the same rule is the footprints: every launch of `quant_x` and `gemm_mma` is checked against
-//! the buffers it is given (`cuda::Commands::dispatch_within`), and `Builder::quantize` refuses, when it builds a
+//! the buffers it is given (`cuda::Commands::dispatch`), and `Builder::quantize` refuses, when it builds a
 //! program, rows wider than `qx_row` (`program.rs`).
 
 #![dialect(Rust)]

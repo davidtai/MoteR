@@ -98,8 +98,10 @@ pub struct Mat {
     /// `Act::Hc`: the stream count and the low rank.
     pub hc: usize,
     pub low: usize,
-    /// An MoE bank: experts picked per token (n rows each), and whether every pick has its own activation row.
+    /// An MoE bank: experts picked per token (n rows each), and whether every pick has its own activation row. The
+    /// bank's experts (`picks` only): its footprint's weights are theirs.
     pub picks: usize,
+    pub experts: usize,
     pub own_rows: bool,
     /// A SwiGLU's gate with its other half, a second weight of the same type and shape.
     pub pair: bool,
@@ -123,6 +125,7 @@ impl Mat {
             hc: 0,
             low: 0,
             picks: 0,
+            experts: 0,
             own_rows: false,
             pair: false,
             conv: None,
@@ -333,6 +336,9 @@ impl Kernels {
         if o.os != 0 {
             macros.push(mac("OS", o.os));
         }
+        if o.picks > 0 {
+            macros.push(mac("EXPERTS", o.experts));
+        }
         if wants_slices(unit_elems(o.ty), o.k) {
             macros.push(mac("UNIT32", 1));
         }
@@ -476,8 +482,9 @@ impl Kernels {
     /// An MoE bank over a chunk's pairs sorted by expert (kernels/cuda/moe_gather.cu, or moe_mma.cu in integers):
     /// `n` outputs an expert. Buffers: 0 x, 1 the bank, 2 out, 3 the gate rows (`Act::Swiglu`) or, `pair`, the up
     /// bank, 4 the picks, 5 the order, 6 the runs. The grid's y counts tiles of `tile` rows (one of the
-    /// MOE_*_TILE_ROWS). `xt`: see `moe_mma`.
-    pub fn moe_gather(&self, ty: GgmlType, k: usize, n: usize, experts: usize, act: Act, pair: bool, tile: usize, xt: usize) -> Result<Launch, Error> {
+    /// MOE_*_TILE_ROWS). `xt`: see `moe_mma`. `picks` (a token's pairs) is for the footprint: the kernels read the
+    /// count of pairs from `runs`.
+    pub fn moe_gather(&self, ty: GgmlType, k: usize, n: usize, experts: usize, picks: usize, act: Act, pair: bool, tile: usize, xt: usize) -> Result<Launch, Error> {
         assert!(k % 64 == 0 && n % 64 == 0);
         let cols: usize = if pair { 32 } else { 64 };
         if Kernels::int_mma(ty) {
@@ -493,6 +500,7 @@ impl Kernels {
                     flag("PAIR", pair),
                     mac("TR", tile),
                     mac("XT", xt),
+                    mac("PICKS", picks),
                 ],
             )?;
             return Ok(Launch { pipeline: p, groups: [n / cols, 1, 1], group: [128, 1, 1] });
@@ -509,6 +517,7 @@ impl Kernels {
                 flag("PAIR", pair),
                 mac("TR", tile),
                 shape,
+                mac("PICKS", picks),
             ],
         )?;
         Ok(Launch { pipeline: p, groups: [n / cols, 1, 1], group: [128, 1, 1] })

@@ -657,7 +657,9 @@ struct Scratch {
     runs: Buffer,
     xg: Buffer,
     /// What GatedDeltaNet's recurrence reads: q, k and v after the conv as halfs, and each value head's log decay
-    /// and strength. `gdn_work` is what it works in.
+    /// and strength. `gdn_work` is what mote's Metal recurrence works in: kernels/cuda/gdn_scan.cu takes no such
+    /// buffer (its head comment), so nothing binds it. It stays allocated, so that the memory a model takes, and the
+    /// context fitted to what is left, are mote's.
     gin: Buffer,
     gb: Buffer,
     gdn_work: Buffer,

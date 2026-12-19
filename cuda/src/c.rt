@@ -100,15 +100,21 @@ unsafe extern "C" {
     pub(crate) safe fn moter_cu_func_get_attribute(value: &mut c_int, attribute: c_int, function: usize) -> c_int;
 
     /// A launch of `function` on `stream`, its parameters the device addresses `args` in order (C refuses more than
-    /// 16). `need`, `room`, `grid`, `most` and `rows` are for the conditions; C reads none of them.
+    /// 16). `need`, `room`, `grid`, `most`, `threads`, `block`, `least`, `last`, `last_most` and `rows` are for the conditions; C
+    /// reads none of them.
     ///
     /// The axiom about the kernel: `function` is the kernel of a `Pipeline` whose footprint is `f`, the buffers that
-    /// `args` start are the ones it takes, `need[i]` is `f.base[i] + f.per_row[i] * rows`, `most` is `f.groups`,
-    /// `grid` is the launch's grid, and the control block that the kernel reads has a row count of at most `rows`.
+    /// `args` start are the ones it takes, `need` and `most` are what `f` gives at `rows` and `last`, `block` and
+    /// `least` are `f`'s, `last_most` is `[f.last_most]`, `grid` and `threads` are the launch's grid and block, and
+    /// the control block that the kernel reads has a row count of at most `rows` and a last position (`pos` plus the
+    /// row count, less 1) of at most `last[0]`. The values that other kernels
+    /// computed and this one indexes by are in the ranges that their producers' contracts state (kernels/src/
+    /// footprint.rs, "Producers").
     /// A launch whose argument `i` starts a range of `room[i]` bytes of device memory then touches only those
-    /// ranges, if `need` fits `room` and `grid` fits `most`. `Commands::dispatch_within` proves both conditions at
-    /// every launch. That the row count is at most `rows` rests on the host's write of the control block
-    /// (TRUST.md).
+    /// ranges, if `need` fits `room`, `grid` fits `most`, `threads` fits `block`, `least` fits `threads` and `last`
+    /// fits `last_most`. `Commands::dispatch` proves both conditions at
+    /// every launch. That the control block's counts are within `rows` and `positions` rests on the host's write of
+    /// it (TRUST.md).
     pub(crate) fn moter_cu_launch(
         function: usize,
         gx: c_uint,
@@ -123,10 +129,18 @@ unsafe extern "C" {
         room: &[u64; 16],
         grid: &[u64; 3],
         most: &[u64; 3],
+        threads: &[u64; 3],
+        block: &[u64; 3],
+        least: &[u64; 3],
+        last: &[u64; 1],
+        last_most: &[u64; 1],
         rows: u64,
     ) -> c_int
         requires need_fits { specs.fits need.now room.now }
-        requires grid_fits { specs.fits grid.now most.now };
+        requires grid_fits { specs.fits grid.now most.now }
+        requires block_fits { specs.fits threads.now block.now }
+        requires block_least { specs.fits least.now threads.now }
+        requires last_fits { specs.fits last.now last_most.now };
 
     pub(crate) safe fn moter_nvrtc_version(major: &mut c_int, minor: &mut c_int);
     /// A program of `source` (C adds the zero byte).

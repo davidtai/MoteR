@@ -15,16 +15,17 @@ rattle_library(
 #   bazel test //state:state_test --test_env=MOTE_KERNELS=$PWD/kernels \
 #     --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf --nocache_test_results
 # Run it inside a GPU window of the box.
-# The harness gets no verdict, so it is unproved: it needs cuda's module `unstated`, which launches the kernels with
-# no stated footprint and which cuda's theorem leaves out (TRUST.md, "Not proved").
 rattle_test(
     name = "state_test",
+    axioms = [
+        "cuda",
+        "sys",
+    ],
     size = "enormous",
     args = ["3600"],
     cc_deps = [],
     crate = ":state",
     foreign_stack = 2 << 20,
-    proved = False,
     tags = [
         "local",
         "manual",

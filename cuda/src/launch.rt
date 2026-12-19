@@ -1,22 +1,26 @@
 //! Launches whose kernel has a stated footprint, proved to fit the buffers that they bind.
 //!
 //! A footprint is a kernel's contract: the buffer indices that it takes as its parameters, and the bytes that it may
-//! read or write from the start of what is bound at each. //kernels states one next to each kernel that it builds
-//! (`kernels/src/footprint.rs`), as a function of the macros that the kernel is compiled with, and only for a kernel
-//! whose every access is guarded by those macros, so that it holds for any grid. It is an axiom about the kernel:
-//! no proof reads the CUDA source. `dispatch_within` launches only when every bound buffer has at least that room,
-//! which is the condition of `moter_cu_launch`'s axiom.
+//! read or write from the start of what is bound at each. //kernels states one for each kernel
+//! (`kernels/src/footprint.rs`), as a function of the macros that the kernel is compiled with, the control block's
+//! row count and positions, and the grid. It is an axiom about the kernel: no proof reads the CUDA source.
+//! `dispatch` launches only when every bound buffer has at least that room, which is the condition of
+//! `moter_cu_launch`'s axiom.
 
 #![dialect(Rust)]
 
-use crate::{c, dim, fail, Commands};
+use std::sync::atomic::Ordering;
+
+use crate::{c, dim, fail, Commands, Launch};
 
 /// A launch's arguments are the device addresses of the buffers set, in the order of their indices.
 pub const MAX_ARGS: usize = 16;
 
-/// What a kernel touches (see the module's comment). At a launch whose control block's row count is at most `rows`,
-/// the kernel touches at most `base[i] + per_row[i] * rows` bytes of the buffer at index `i`, provided that its grid
-/// has at most `groups[a]` blocks on each axis `a`.
+/// What a kernel touches (see the module's comment). At a launch whose control block's row count is at most `rows`
+/// and whose last history position (its `pos` plus its row count, less 1) is at most `last`, the kernel touches at
+/// most `base[i] + per_row[i] * rows + per_pos[i] * last + per_block[i] * (last / block_div)` bytes of the buffer at
+/// index `i`, provided that its grid has at most `groups[a] + groups_per_row[a] * rows` blocks on each axis `a`, of
+/// at least `least[a]` and at most `block[a]` threads, and that `last` is at most `last_most`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Footprint {
     /// The indices whose buffers the kernel takes as its parameters, in order, a bit each.
@@ -25,8 +29,20 @@ pub struct Footprint {
     /// for each row of the control block's count: 0 at an index it doesn't take.
     pub base: [u64; MAX_ARGS],
     pub per_row: [u64; MAX_ARGS],
-    /// The largest grid that the bytes hold for: `u64::MAX` on an axis whose every block is guarded.
+    /// How many more for each history position up to the last, and for each block of `block_div` positions up to it
+    /// (`block_div` 0: none).
+    pub per_pos: [u64; MAX_ARGS],
+    pub per_block: [u64; MAX_ARGS],
+    pub block_div: u64,
+    /// The largest last position that the bytes hold for.
+    pub last_most: u64,
+    /// The largest grid that the bytes hold for, and how many more blocks for each row: `u64::MAX` on an axis whose
+    /// every block is guarded.
     pub groups: [u64; 3],
+    pub groups_per_row: [u64; 3],
+    /// The fewest and the most threads of a block: 0 and `u64::MAX` on an axis that any number of threads suits.
+    pub least: [u64; 3],
+    pub block: [u64; 3],
 }
 
 /// Whether each `need` is at most the `room` at its index.
@@ -44,11 +60,22 @@ fn fits(need: &[u64], room: &[u64]) -> bool
 }
 
 impl Commands {
+    /// `dispatch` of `l` with no control block: rows and the last position 0.
+    pub fn launch(&mut self, l: &Launch) {
+        self.set_pipeline(l.pipeline);
+        self.dispatch(l.groups, l.group, 0, 0);
+    }
+
     /// Launches `groups` blocks of `group` threads each, per axis, at a control block whose row count is at most
-    /// `rows`, if the pipeline has a footprint, the buffers set are the ones it takes, the grid is within its
-    /// footprint's, and each buffer has the room it needs. Otherwise prints why and launches nothing, and the next
-    /// `wait` fails, as for a launch that the driver refuses.
-    pub fn dispatch_within(&mut self, groups: [usize; 3], group: [usize; 3], rows: u64) {
+    /// `rows` and whose last history position is at most `last`, if the pipeline has a footprint, the buffers set are
+    /// the ones it takes, the grid and the block are within its footprint's, and each buffer has the room it needs.
+    /// Otherwise prints why and launches nothing, and the next `wait` fails, as for a launch that the driver refuses.
+    /// After a refusal nothing more launches until `wait`: a later kernel may index by what the refused one would
+    /// have written. Every launch goes through here: a pipeline with no footprint is refused.
+    pub fn dispatch(&mut self, groups: [usize; 3], group: [usize; 3], rows: u64, last: u64) {
+        if self.shared.failed.load(Ordering::Relaxed) {
+            return;
+        }
         let f = match self.footprint {
             Some(f) => f,
             None => {
@@ -63,15 +90,29 @@ impl Commands {
             return;
         }
         let grid: [u64; 3] = [groups[0] as u64, groups[1] as u64, groups[2] as u64];
+        let threads: [u64; 3] = [group[0] as u64, group[1] as u64, group[2] as u64];
+        let blocks = if f.block_div == 0 { 0 } else { last / f.block_div };
         let mut need = [0u64; MAX_ARGS];
         for i in 0..MAX_ARGS {
-            need[i] = f.base[i] + f.per_row[i] * rows;
+            need[i] = f.base[i] + f.per_row[i] * rows + f.per_pos[i] * last + f.per_block[i] * blocks;
         }
+        let most: [u64; 3] = [
+            f.groups[0].saturating_add(f.groups_per_row[0].saturating_mul(rows)),
+            f.groups[1].saturating_add(f.groups_per_row[1].saturating_mul(rows)),
+            f.groups[2].saturating_add(f.groups_per_row[2].saturating_mul(rows)),
+        ];
         // Copies, which `start_timing` can't change.
         let room = self.room;
         let (args, n) = self.args();
-        if !fits(&grid, &f.groups) {
-            eprintln!("cuda launch: a grid of {:?} blocks, past the kernel's footprint's {:?}", grid, f.groups);
+        let at: [u64; 1] = [last];
+        let at_most: [u64; 1] = [f.last_most];
+        if !fits(&at, &at_most) {
+            eprintln!("cuda launch: position {}, past the kernel's footprint's {}", last, f.last_most);
+            self.refused();
+            return;
+        }
+        if !fits(&grid, &most) || !fits(&threads, &f.block) || !fits(&f.least, &threads) {
+            eprintln!("cuda launch: a grid of {:?} blocks of {:?}, past the kernel's footprint's {:?} of {:?} to {:?}", grid, threads, most, f.least, f.block);
             self.refused();
             return;
         }
@@ -95,7 +136,12 @@ impl Commands {
                 &need,
                 &room,
                 &grid,
-                &f.groups,
+                &most,
+                &threads,
+                &f.block,
+                &f.least,
+                &at,
+                &at_most,
                 rows,
             )
         };

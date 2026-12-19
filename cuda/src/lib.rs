@@ -21,15 +21,13 @@
 //!   can't call through a function pointer (FFI README, "What is proved"). Every import is in `c.rt`, with its
 //!   contract. Handles are integers, and a buffer's memory is a `Memory` that C reads.
 //! - `copy`, `zero`, `publish` and `fetch` panic on a range past the buffer's end, where mote's GPU wrote past it.
-//! - A pipeline that //kernels gives a footprint (the bytes its kernel touches in each bound buffer) launches only if
-//!   each bound buffer has that room (`Commands::dispatch_within`, proved). Others launch as in mote
-//!   (`unstated.rs`, unproved).
+//! - Every pipeline has a footprint from //kernels (the bytes its kernel touches in each bound buffer), and launches
+//!   only if each bound buffer has that room (`Commands::dispatch`, `launch.rt`, proved).
 //! - Metal's `Pool` and `release` do nothing on CUDA, so they are left out.
 
 
 mod c;
 mod launch;
-mod unstated;
 
 use std::ffi::{c_int, c_uint};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
