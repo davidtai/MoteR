@@ -1,0 +1,31 @@
+load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
+
+# Conversation slots, the prefix cache and the drafted decode (mote's src/state.zig).
+rattle_library(
+    name = "state",
+    proved = False,
+    test_deps = ["//tokenizer"],
+    deps = [
+        "//cuda",
+        "//model",
+        "@rattle//library/std",
+    ],
+)
+
+# Needs what //model:model_test needs:
+#   bazel test //state:state_test --test_env=MOTE_KERNELS=$PWD/kernels \
+#     --test_env=MOTE_TEST_GGUF=/path/to/pack-00001-of-0000N.gguf --nocache_test_results
+# Run it inside a GPU window of the box.
+rattle_test(
+    name = "state_test",
+    size = "enormous",
+    args = ["3600"],
+    cc_deps = [],
+    crate = ":state",
+    foreign_stack = 2 << 20,
+    proved = False,
+    tags = [
+        "local",
+        "manual",
+    ],
+)

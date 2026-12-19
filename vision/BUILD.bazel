@@ -1,0 +1,13 @@
+load("@rattle//bazel:rules.bzl", "rattle_library")
+
+# Images on Linux (mote's src/vision_none.zig): no vision tower, and a request with a picture is told so. mote's
+# src/vision.zig runs only on macOS (ImageIO and Metal kernels), so it has no port.
+rattle_library(
+    name = "vision",
+    proved = False,
+    deps = [
+        "//cuda",
+        "//kernels",
+        "@rattle//library/std",
+    ],
+)
