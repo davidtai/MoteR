@@ -2,8 +2,10 @@
 
 MoteR is the Rattle port of mote. Its binary is `moter`. "mote" in this repository means the original Zig engine.
 
-> **Status: nothing has been compiled yet.** Every file in this repository was written on a laptop, against Rattle's
-> documents and examples. No Bazel, Rattle, Zig or test run has checked it. The first box run will find errors.
+> **Status (2026-12-19):** `bazel build //...` passes on the test box (x86-64 Linux, RTX PRO 6000 Blackwell, CUDA 13.2,
+> Rattle `3237c149`), and `moter` serves Qwen4-35B-A3B Q8_0 with and without MTP. Its replies at temperature 0 are
+> byte-identical to mote's (mote with the MTP qx fix), and so are the lines of `moter logits` and `moter drafts`.
+> See "Results on the test box" below for every test.
 
 ## Goal
 
@@ -90,7 +92,7 @@ place that uses it:
 
 | Crate | Depends on | Holds |
 |---|---|---|
-| `//sys` | std | The only `unsafe extern "C"` imports: `mmap`/`munmap`, `dlopen`/`dlsym` (`sys::Library`); later `fork`/`execve`/`pipe`/`dup2`/`waitpid`/`poll`/`_exit`, `tcgetattr`/`tcsetattr`/`ioctl`. Safe wrappers only. |
+| `//sys` | std | The only `unsafe extern "C"` imports: `mmap`/`munmap`, `dlopen`/`dlsym` (`sys::Library`), `posix_spawn` and its attributes and file actions, `pipe2`/`waitpid`/`kill`/`poll`/`_exit`, `tcgetattr`/`tcsetattr`/`ioctl`. Safe wrappers only. |
 | `//quants` | std | `GgmlType`, block geometry, the CPU reference dequant, the IQ tables. |
 | `//gguf` | quants, sys | The mapped GGUF reader. |
 | `//tokenizer` | gguf | The Qwen4 BPE tokenizer and its Unicode classes. |
@@ -120,7 +122,9 @@ place that uses it:
 | `comptime` reflection over a struct's fields | `cuda.zig` `openLibrary` | One `transmute(symbol(..)?)` line a function in `Driver::open` and `Nvrtc::open`. |
 | `std.hash.Wyhash` | `cuda.zig` cache key | FNV-1a with 128 bits over the same inputs (source with macros, arch flag, NVRTC version). The cubins go to `~/.cache/moter`, apart from mote's `~/.cache/mote`, whose names come from the other hash. |
 | Buffers copied by value, freed by `deinit` | `cuda.zig` | `cuda::Buffer` owns its memory and frees it on drop, after it makes its context current. Launches take `&Buffer`. As in mote, a buffer is dropped only after its last launch has finished. |
-| `fork`, `execve`, `waitpid` | `agent.zig` (bash tool), `models.zig` (curl) | `sys::run` (curl) and `sys::Child` (bash) in `//sys/src/process.rs`. Rattle's std can't start a process. The child calls only the imports (`setpgid`, `open`, `dup2`, `close`, `sigprocmask`, `signal`, `execve`, `_exit`), with every C string and pointer array built before the `fork`, since another thread may hold the allocator. It resets `SIGPIPE` and the signal mask before `execve` (FFI README). `envp` is built from `std::env::vars_os()`, which is the environment libc gave `main`, as mote's `environ` was. |
+| `fork`, `execve`, `waitpid` | `agent.zig` (bash tool), `models.zig` (curl) | `sys::run` (curl) and `sys::Child` (bash) in `//sys/src/process.rs`, over glibc's `posix_spawn`. Rattle's std can't start a process, and the child of a `fork` must not run Rattle code while other threads may hold a lock or the allocator (FFI README), as moter's do. `posix_spawn` runs no Rattle code in the child. Its attributes give the child an empty signal mask and `SIGPIPE` at its default (Rattle's runtime ignores it, and `Signals::new` blocks SIGINT and SIGWINCH), and bash a process group of its own; its file actions put `/dev/null` on 0 and the pipe on 1 and 2. `envp` is built from `std::env::vars_os()`, which is the environment libc gave `main`, as mote's `environ` was. |
+| `@cos`, `@sin`, `@exp`, `@log`, `std.math.pow` | `model.zig` (rope, log-sum-exp), `sample.zig` | `model/src/zmath.rs`: Zig 0.17.1's compiler_rt functions (musl's `cosf`, `sinf`, `expf`, `logf`, `exp`; ARM's `log`) and std's `pow` and `ldexp`, step for step. Rattle's own round correctly, so they differ from Zig's in the last bit now and then (rope's frequencies at 13 of 32 places, its angles at 275 of 640,000), and one bit moves an expert's routing and then the greedy reply. Equal to Zig's on 5,264,705 inputs on the test box. |
+| `{d:.N}` of a float | `main.zig` (`logits`), `api.zig` (`logprob`), `agent.zig`, `models.zig` | `json::fixed32` and `fixed64`: Zig rounds the fewest digits half up (`-3.7518` for the f32 `-3.75175`, `1.0` for `0.95`), where Rust's `{:.N}` rounds the exact value. The fewest digits are `json::shortest32` and `shortest64`, which also give `py_float` its digits: where two are equally near, Rattle's `{:e}` takes the upper one and Zig's Ryu and Python's repr the even one. Equal to Zig's text on 2,088,779 values and to Python's repr on 7,369,201 f64s. |
 | Signal handlers (`signal`, `sigaction`) | `agent.zig` (SIGINT), `tui.zig` (SIGWINCH) | `agent::listen` subscribes to SIGINT and SIGWINCH with `std::signal::Signals` first thing in agent mode, before the pack search starts the GPU and before any thread, and a watcher thread reads them. SIGINT when not busy closes the TUI and `_exit(130)`s, as mote's handler did (and now also during the download and the load, where mote died by the default action); when busy it sets `INTERRUPTED`. SIGWINCH sets the TUI's `RESIZED`; since nothing interrupts the key read now, it polls stdin in steps of 100 ms and looks at `RESIZED` between them. The API server subscribes to nothing, as mote. |
 | Global `var` (no `static mut`) | `tui.zig` (the screen), `agent.zig` (`busy`, `interrupted`), `cuda.zig` (`init_lock`, the driver table) | The value moves into a struct that its user owns, or into a `static` `OnceLock` or `Mutex`. `//cuda` keeps its globals in one `Shared` that `Device::init` leaks once, and the device in `static DEVICE: Mutex<Option<Device>>` (`const_eval = True`). The TUI's screen is `static SCREEN: Mutex<Option<Screen>>`, `Some` while the box is up, which the agent's thread, the loading line's thread and the signal watcher share; the keyboard's buffer is `static KEYS`; `busy` and `interrupted` are `AtomicBool`s. |
 | `union(enum)` | `gguf.zig` `Value`, `std.json.Value` | Rust enums. |
@@ -165,7 +169,9 @@ Output bytes are meant to match mote's. These differences are on purpose:
   included. When a conversation too long to summarize has its tool results cut to 2,000 bytes, the cut goes back to
   a character's start, since a JSON string here is text (Zig cut at the byte). Ctrl-C before the agent's prompt
   (during the download or the load) ends the program as at the prompt: the terminal is given back and the status is
-  130. The bash log is still `/tmp/mote-bash-<n>.log`, `<n>` the wall clock's nanoseconds.
+  130. The bash log is still `/tmp/mote-bash-<n>.log`, `<n>` the wall clock's nanoseconds. Where `/bin/bash` can't be
+  started, `posix_spawn` fails and the tool says "Could not start bash", where mote's forked child exited with 127
+  ("Command exited with code 127").
 
 ## Test plan
 
@@ -221,6 +227,42 @@ Tests run the real code on real data. No test checks source text, and no test fa
    list as JSON text, not found, not unique, overlap, no change, no edits), bash's merged output, exit code, empty
    output, `/dev/null` stdin, timeout, and the 2,000-line tail with the full output saved.
 
+## Results on the test box
+
+2026-12-19, at this branch's head, on the test box: x86-64 Ubuntu 24.04, RTX PRO 6000 Blackwell (compute capability 12.0),
+driver 595.99.02, CUDA 13.2, Rattle `3237c149`, the Q8_0 pack of Qwen4-35B-A3B (unsloth). Every GPU step held
+an exclusive GPU lock. The reference is mote-fix: mote `e1a6e36` with the MTP `qx` fix that `//model` has
+(`model/src/lib.rs`), in a release build.
+
+| Step | Result |
+|---|---|
+| `bazel build //...` (18 crates, the binary, the fixtures) | Pass |
+| `//quants:quants_test` | 19 of 19 |
+| `//json:json_test` | 13 of 13 |
+| `//agent:agent_test` | 6 of 6 |
+| `//kernels:kernels_test` | 22 of 22 |
+| `//tokenizer:tokenizer_test` | 1 of 1 (23 texts, both ways) |
+| `//chat:chat_test` | 6 of 6 |
+| `moter selftest <pack> tests/fixtures/oracle.json` | 23 texts, 31 chat cases, 0 failed |
+| `//state:state_test` | 1 of 1 |
+| `//model:model_test` | 4 of 5 checks. The MTP head, 1 against 4096 rows a forward: median 0.0603, bar 0.05. mote-fix gives 0.0603 on the same 2,405 ids, from lines byte-identical to `moter`'s. The bar is model.py's, set on Metal, where a chunk multiplies halfs; on CUDA a chunk's integer GEMM quantizes its inputs to 8 bits (`qx`), which rounds more. The trunk's own chunk check (8 against 4096 rows, mean 0.0908, bar 0.1) passes. The bar is left as it is. |
+| `moter logits` and `moter drafts`, 1, 8 and 4096 rows, on the test's ids | Byte-identical to mote-fix's, all six |
+| `tests/api.sh`: `tests/api.py` against `moter --no-agent` and `--no-mtp` | 45 of 46. FAIL "a seed is reproducible": at seed 7 and temperature 1.5 the first request (a fresh prefill) and the second (resumed from the prefix cache) differ. mote-fix fails the same way, with the same four replies to the bit (MTP on and off), so this is mote's behaviour on CUDA: the chunked prefill and the resumed one round differently, and temperature 1.5 turns that into another token. |
+| `tests/api.sh`: the agent with piped stdin | Pass (write, bash, edit and read; `1 8 27 64 125`). `api.sh` stops at `api.py`'s failure (`set -e`), so this case ran on its own, with the same command. |
+| Greedy equivalence: p01, p14, p21 (about 17,700 prompt tokens), temperature 0, seed 1234, 1,024 tokens, `/v1/chat/completions` | Byte-identical replies from mote-fix and `moter`, MTP on and off: one sha256 per prompt over the 4 arms |
+
+What the first build changed:
+
+- `sys::Mapping` and `sys::Library` are `Send` and `Sync` (raw pointers), or `Server` isn't `Sync`.
+- `sys` starts programs with `posix_spawn`, not `fork` (see "Zig features with no Rattle equivalent").
+- The kernels test binds its buffers after its pipeline: on CUDA, `set_pipeline` clears the bindings, as in mote's
+  `cuda.zig`, so the Metal order launched with no arguments (`cuLaunchKernel`: invalid argument).
+- `model/src/zmath.rs` (Zig's float functions) and `json::fixed32`/`fixed64`/`shortest32`/`shortest64` (Zig's
+  `{d:.N}` and the fewest digits with ties to even): without them the trunk's pick differed from mote's at 264 of
+  2,405 positions, and printed log-probabilities differed in the 4th decimal.
+
+No Rattle compiler bug came up.
+
 ## Slices
 
 1. **Done:** the Bazel module, `//sys` (mapping), `//quants`, `//gguf`, `//tokenizer`, the fixture crates and their
@@ -248,75 +290,75 @@ the API that the table below assumes, and build only once 4 has merged.
 
 The code depends on these points. The first box build answers them.
 
-| Question | Where |
-|---|---|
-| Can a `rattle_library`'s `root` and `srcs` be a genrule's output? | `tests/fixtures/BUILD.bazel` |
-| Does `self as u32` work on a fieldless enum with explicit discriminants, with no `repr`? | `quants/src/lib.rs` `GgmlType::id` |
-| Do a `rattle_test`'s `cc_deps = []` and `proved = False` reach its harness? (`compiler/antt/tests` does this.) | `tokenizer/BUILD.bazel` |
-| Does `HashMap<Vec<u8>, V>::get` take a `&[u8]`? | gguf, tokenizer |
-| Does `format!("{:05}", n)` pad with zeros? | `gguf::File::open_with_ple` |
-| Does `Value<'static>` coerce to `Value<'a>` (covariance) in `Stored::view`? | gguf |
-| Does `OsString::to_str` exist? | `gguf::find_ple` |
-| Do genrules have `python3`, `od` and `awk` on the box's `PATH` under `--incompatible_strict_action_env`? | `tests/fixtures/BUILD.bazel` |
-| Does a hand-written `impl Drop` on an enum that also derives `Clone` and `Debug` work in the dialect, with `pop` moving the children out in `drop`? | `json/src/lib.rs:135` |
-| Does `format!("{:e}", x)` on an `f64` give Rust's shortest digits (`1.5e0`, `1e-7`, `1e22`)? Read from `library/std/src/fmt/float.rt`, not run. | `json/src/lib.rs:727` |
-| Does `str::parse::<f64>` read `1E5`, `1e+22` and `-0.0`, and give infinity (or an error) for `1e400`? Either keeps `py_dumps` right. | `json/src/lib.rs:168` |
-| Does `Vec<&str>::sort` work under the dialect's loose `Ord`? | `json/src/lib.rs:275` |
-| Do match guards (`Some(c) if c == b`) and range patterns on `u8` and `u32` compile? | `json/src/lib.rs:457`, `:484`, `:603`; `chat/src/lib.rs:741` |
-| Do `&b".."` literals coerce to `&[u8]` in typed arrays (`[&[u8]; 12]`) and in calls (`extend_from_slice(b"..")`)? The library's own tests do the second. | `json/src/tests.rs:118`, `:212`; throughout |
-| Is `std::str::from_utf8` (core's `str::from_utf8`) reachable at that path? | `json/src/lib.rs:811`, `chat/src/lib.rs:730` |
-| Does the borrow checker split fields as Rust's does: `self.stopped` and `self.content` written while `text` borrows `self.held`? | `chat/src/lib.rs:468` |
-| Does `&mut *self.out` reborrow a `&'a mut` field through `&mut self`, and does `if let Some(list) = &mut self.images` push through the `&mut &mut Vec`? | `chat/src/lib.rs:80`, `:183` |
-| Does `concat!` give a `&str` literal in a `.rs` file? | `chat/src/lib.rs:270`, `moter/src/main.rs` `USAGE` |
-| Does `std::env::args()` iterate as Rust's does? `Args::next` panics on an argument that isn't UTF-8, where Zig took any bytes. | `moter/src/main.rs:29` |
-| Can `moter` write raw bytes with `std::io::stdout().write_all`, interleaved with `eprintln!`? Token text need not be UTF-8. | `moter/src/main.rs:112` |
-| Does a `Renderer` that holds `&mut ids` release it after its last use (NLL), so that `same_ids(&ids, ..)` compiles? | `moter/src/selftest.rs:91` |
+| Question | Where | First build (the test box, 2026-12-19) |
+|---|---|---|
+| Can a `rattle_library`'s `root` and `srcs` be a genrule's output? | `tests/fixtures/BUILD.bazel` | Yes. |
+| Does `self as u32` work on a fieldless enum with explicit discriminants, with no `repr`? | `quants/src/lib.rs` `GgmlType::id` | Yes. |
+| Do a `rattle_test`'s `cc_deps = []` and `proved = False` reach its harness? (`compiler/antt/tests` does this.) | `tokenizer/BUILD.bazel` | Yes. |
+| Does `HashMap<Vec<u8>, V>::get` take a `&[u8]`? | gguf, tokenizer | Yes. |
+| Does `format!("{:05}", n)` pad with zeros? | `gguf::File::open_with_ple` | Yes. |
+| Does `Value<'static>` coerce to `Value<'a>` (covariance) in `Stored::view`? | gguf | Yes. |
+| Does `OsString::to_str` exist? | `gguf::find_ple` | Yes. |
+| Do genrules have `python3`, `od` and `awk` on the box's `PATH` under `--incompatible_strict_action_env`? | `tests/fixtures/BUILD.bazel` | Yes. |
+| Does a hand-written `impl Drop` on an enum that also derives `Clone` and `Debug` work in the dialect, with `pop` moving the children out in `drop`? | `json/src/lib.rs:135` | Yes. |
+| Does `format!("{:e}", x)` on an `f64` give Rust's shortest digits (`1.5e0`, `1e-7`, `1e22`)? Read from `library/std/src/fmt/float.rt`, not run. | `json/src/lib.rs:727` | Yes, the fewest digits, but where two are equally near it takes the upper one; Zig's Ryu and Python's repr take the even one. `json::shortest64` corrects that (`py_float`, `fixed64`). |
+| Does `str::parse::<f64>` read `1E5`, `1e+22` and `-0.0`, and give infinity (or an error) for `1e400`? Either keeps `py_dumps` right. | `json/src/lib.rs:168` | Yes. |
+| Does `Vec<&str>::sort` work under the dialect's loose `Ord`? | `json/src/lib.rs:275` | Yes. |
+| Do match guards (`Some(c) if c == b`) and range patterns on `u8` and `u32` compile? | `json/src/lib.rs:457`, `:484`, `:603`; `chat/src/lib.rs:741` | Yes. |
+| Do `&b".."` literals coerce to `&[u8]` in typed arrays (`[&[u8]; 12]`) and in calls (`extend_from_slice(b"..")`)? The library's own tests do the second. | `json/src/tests.rs:118`, `:212`; throughout | Yes. |
+| Is `std::str::from_utf8` (core's `str::from_utf8`) reachable at that path? | `json/src/lib.rs:811`, `chat/src/lib.rs:730` | Yes. |
+| Does the borrow checker split fields as Rust's does: `self.stopped` and `self.content` written while `text` borrows `self.held`? | `chat/src/lib.rs:468` | Yes. |
+| Does `&mut *self.out` reborrow a `&'a mut` field through `&mut self`, and does `if let Some(list) = &mut self.images` push through the `&mut &mut Vec`? | `chat/src/lib.rs:80`, `:183` | Yes. |
+| Does `concat!` give a `&str` literal in a `.rs` file? | `chat/src/lib.rs:270`, `moter/src/main.rs` `USAGE` | Yes. |
+| Does `std::env::args()` iterate as Rust's does? `Args::next` panics on an argument that isn't UTF-8, where Zig took any bytes. | `moter/src/main.rs:29` | Yes. |
+| Can `moter` write raw bytes with `std::io::stdout().write_all`, interleaved with `eprintln!`? Token text need not be UTF-8. | `moter/src/main.rs:112` | Yes. |
+| Does a `Renderer` that holds `&mut ids` release it after its last use (NLL), so that `same_ids(&ids, ..)` compiles? | `moter/src/selftest.rs:91` | Yes. |
 
 ### Slice 3 (`//cuda`, `//kernels`)
 
-| Question | Where |
-|---|---|
-| Does `transmute` from `*mut c_void` to an `unsafe extern "C" fn(..)` compile and run in an unproved crate, with `To` inferred from a struct field? Both are one word. | `cuda/src/lib.rs` `Driver::open`, `Nvrtc::open` |
-| Does a call through an `unsafe extern "C" fn` field, `(self.driver.cu_init)(0)`, go through C's convention when the address came from C? `crossing.rt` says that `CallOfPointer` does. | `cuda/src/lib.rs`, every driver call |
-| Does the adapter handle `cuLaunchKernel`'s 11 arguments, 5 of them on the stack? The largest test, `tests/ffi/large_values`, has 8. | `cuda/src/lib.rs` `Commands::dispatch` |
-| Are `dlopen` and `dlsym` found with `cc_deps = []`? They are in glibc's `libc.so.6` from 2.34 on. On an older glibc, `//sys` needs `-ldl`. | `sys/src/lib.rs` |
-| Is the image dynamically linked, so that `dlopen` of `libcuda.so.1` works? `bazel/foreign.bzl` links it with `rust_binary`, which is dynamic on `x86_64-unknown-linux-gnu`. | `cuda/src/lib.rs` `Driver::open` |
-| Are 2 MiB of foreign stack enough for NVRTC and the driver, and does `foreign_stack` reach the harness through `rattle_test`? `//moter` will need the same setting. | `kernels/BUILD.bazel` |
-| Does Bazel pass `--test_env` through `bazel/run_tests.sh` to the harness, and does the `local` tag reach the test action? | `kernels/BUILD.bazel` |
-| Do `unsafe impl Send` and `unsafe impl Sync` work on a `.rs` struct that holds raw pointers and fn pointers? | `cuda/src/lib.rs` `Handle`, `Shared`, `Buffer` |
-| Does `static DEVICE: Mutex<Option<Device>> = Mutex::new(None)` build with `const_eval = True`? (`tests/library/values/const_calls.rs` does the same with other types.) | `cuda/src/lib.rs` |
-| Does `Box::leak` coerce to `&'static Shared`? | `cuda/src/lib.rs` `Device::init` |
-| Do `u128` arithmetic (`wrapping_mul`) and `format!("{:016x}")` work? | `cuda/src/lib.rs` `Fnv128`, `Device::library` |
-| Does a `&mut c_int` argument coerce to the `*mut c_int` parameter of an `extern "C" fn` pointer? | `cuda/src/lib.rs`, every out-parameter |
-| Does `String::from_utf8_lossy(..).to_string()` work on Rattle's `CowStr`? | `cuda/src/lib.rs` `Driver::fail`, `compile_program` |
-| Does `HashMap<String, Pipeline>::get(&String)` work in the dialect's maps? | `kernels/src/lib.rs` `Kernels::get`, `source` |
-| Does `self as i64` work on `Act`, which has explicit discriminants and no `repr`? (The same question as `GgmlType::id`.) | `kernels/src/lib.rs` `Act::id` |
-| Does `&quant_fixtures::Q4_0` coerce from `&[u8; N]` to `&'static [u8]` in a `match` arm? | `kernels/src/tests.rs` `fixture` |
-| Does `libcuda.so` of the CUDA 13.2 driver still export `cuEventElapsedTime`, `cuDeviceTotalMem_v2` and the other names of mote's table? mote uses the same names. | `cuda/src/lib.rs` `Driver::open` |
+| Question | Where | First build (the test box, 2026-12-19) |
+|---|---|---|
+| Does `transmute` from `*mut c_void` to an `unsafe extern "C" fn(..)` compile and run in an unproved crate, with `To` inferred from a struct field? Both are one word. | `cuda/src/lib.rs` `Driver::open`, `Nvrtc::open` | Yes. |
+| Does a call through an `unsafe extern "C" fn` field, `(self.driver.cu_init)(0)`, go through C's convention when the address came from C? `crossing.rt` says that `CallOfPointer` does. | `cuda/src/lib.rs`, every driver call | Yes. |
+| Does the adapter handle `cuLaunchKernel`'s 11 arguments, 5 of them on the stack? The largest test, `tests/ffi/large_values`, has 8. | `cuda/src/lib.rs` `Commands::dispatch` | Yes: a standalone reproduction (an import and a pointer from C, 5 arguments on the stack) and the kernels test. |
+| Are `dlopen` and `dlsym` found with `cc_deps = []`? They are in glibc's `libc.so.6` from 2.34 on. On an older glibc, `//sys` needs `-ldl`. | `sys/src/lib.rs` | Yes. |
+| Is the image dynamically linked, so that `dlopen` of `libcuda.so.1` works? `bazel/foreign.bzl` links it with `rust_binary`, which is dynamic on `x86_64-unknown-linux-gnu`. | `cuda/src/lib.rs` `Driver::open` | Yes. |
+| Are 2 MiB of foreign stack enough for NVRTC and the driver, and does `foreign_stack` reach the harness through `rattle_test`? `//moter` will need the same setting. | `kernels/BUILD.bazel` | Yes: NVRTC, the driver and every GPU test run with them. |
+| Does Bazel pass `--test_env` through `bazel/run_tests.sh` to the harness, and does the `local` tag reach the test action? | `kernels/BUILD.bazel` | Yes. |
+| Do `unsafe impl Send` and `unsafe impl Sync` work on a `.rs` struct that holds raw pointers and fn pointers? | `cuda/src/lib.rs` `Handle`, `Shared`, `Buffer` | Yes. They are needed on `sys::Mapping` and `sys::Library` too: without them `Server` is not `Sync`, and `http::serve` is refused. |
+| Does `static DEVICE: Mutex<Option<Device>> = Mutex::new(None)` build with `const_eval = True`? (`tests/library/values/const_calls.rs` does the same with other types.) | `cuda/src/lib.rs` | Yes. |
+| Does `Box::leak` coerce to `&'static Shared`? | `cuda/src/lib.rs` `Device::init` | Yes. |
+| Do `u128` arithmetic (`wrapping_mul`) and `format!("{:016x}")` work? | `cuda/src/lib.rs` `Fnv128`, `Device::library` | Yes. |
+| Does a `&mut c_int` argument coerce to the `*mut c_int` parameter of an `extern "C" fn` pointer? | `cuda/src/lib.rs`, every out-parameter | Yes. |
+| Does `String::from_utf8_lossy(..).to_string()` work on Rattle's `CowStr`? | `cuda/src/lib.rs` `Driver::fail`, `compile_program` | Yes. |
+| Does `HashMap<String, Pipeline>::get(&String)` work in the dialect's maps? | `kernels/src/lib.rs` `Kernels::get`, `source` | Yes. |
+| Does `self as i64` work on `Act`, which has explicit discriminants and no `repr`? (The same question as `GgmlType::id`.) | `kernels/src/lib.rs` `Act::id` | Yes. |
+| Does `&quant_fixtures::Q4_0` coerce from `&[u8; N]` to `&'static [u8]` in a `match` arm? | `kernels/src/tests.rs` `fixture` | Yes. |
+| Does `libcuda.so` of the CUDA 13.2 driver still export `cuEventElapsedTime`, `cuDeviceTotalMem_v2` and the other names of mote's table? mote uses the same names. | `cuda/src/lib.rs` `Driver::open` | Yes: `Driver::open` finds every name. |
 
 ### Slices 5 and 6 (`//http`, `//server`, `//packs`, `//agent`, `//moter`)
 
-| Question | Where |
-|---|---|
-| Does `Signals::new` succeed in `moter`'s `main` thread, before any thread? Does the runtime start none of its own first? | `agent/src/lib.rs` `listen` |
-| Does a process-directed SIGINT reach the `signalfd` while every Rattle thread and every CUDA thread (made later, so with the mask) blocks it? | `agent/src/lib.rs` `watch` |
-| Is calling the imports in a `fork`'s child safe in Rattle, given that the FFI README says the child "mustn't return to Rattle code" if another thread may have held a lock? The child runs only extern calls with values made before the `fork`. The fallback is `posix_spawn` with file actions and attributes (`setpgroup`, `setsigmask`, `setsigdefault`), which runs no Rattle code in the child. | `sys/src/process.rs` |
-| Do `#[link_name = "ioctl"]` and `#[link_name = "open"]` work in an `unsafe extern "C"` block of a `.rs` file? | `sys/src/terminal.rs`, `sys/src/process.rs` |
-| Can an `extern "C"` import return `()` for `_exit`, followed by `loop {}` to give `!`? | `sys/src/process.rs` `exit_now` |
-| Does a `#[repr(C)]` struct with a `[u8; 32]` field and a `u8` before it (`Termios`) get C's padding (60 bytes)? | `sys/src/terminal.rs` |
-| Do `static SCREEN: Mutex<Option<Screen>> = Mutex::new(None)` and `static KEYS: Mutex<Keys> = Mutex::new(Keys { typed: [0; 256], .. })` build with `const_eval = True`? | `agent/src/tui.rs` |
-| Is `std::signal` the path of `library/std/src/signal.rt`, and is `Signal::Interrupt` matched as `Ok(Signal::Interrupt)`? | `agent/src/lib.rs` |
-| Does `OsString::into_encoded_bytes` / `OsStr::as_encoded_bytes` exist on Rattle's types (`os/unix.rt` calls them)? Does `PathBuf::as_path().as_os_str()` reach it? | `sys/src/process.rs`, `packs/src/lib.rs`, `agent/src/lib.rs` `run`, `moter/src/serve.rs` |
-| Does `TcpListener::bind(SocketAddrV4)` take it as `ToSocketAddrs` (`net/lookup.rt` has the impl)? Do `TcpStream::peek`, `set_write_timeout` and `AsRawFd` exist as in Rust? | `http/src/lib.rs` |
-| Does `std::thread::Builder::new().spawn(..)` give `Err` (not abort) when refused, and does dropping its handle detach? | `http/src/lib.rs` `serve`, `agent/src/lib.rs` `listen`, `agent/src/tui.rs` |
-| Does `http::serve`'s `fn(&T, &mut Conn)` take `Server::handle`, and is `Server: Sync` (a `Tokenizer`, and a `Mutex<Engine>` whose `Engine` holds the model's CUDA buffers and the cache, has to be `Send`)? | `moter/src/serve.rs`, `server/src/lib.rs` |
-| Do byte-string patterns match a `&[u8]` (`match word { b"off" | b"none" => .. }`)? | `server/src/lib.rs` `effort_of` |
-| Does `Renderer`'s and `Parser`'s single lifetime accept a mix of `&self.tok`, the request's `tools` and a local `stops` (covariance)? Does `Parser::new(.., &[], ..)` give the empty slice a long enough lifetime? | `server/src/lib.rs`, `agent/src/lib.rs` `generate` |
-| Does `let Engine { md, cache, .. } = engine;` on a `&'e mut Engine`, then `&mut **md` and `cache.acquire(..)` annotated `&'e mut`, split the borrows as Rust's checker does? | `server/src/lib.rs` `start`, `see` |
-| Does `format!` with width and alignment (`{:>2}`, `{:<16}`, `{:08x}`, `{:05}`) pad as Rust's does? | `packs/src/lib.rs` `show`, `server/src/lib.rs` |
-| Does `std::fs::File::close` (Rattle's own method) exist as `fs/file.rt` says, and does `File::create` truncate? | `agent/src/lib.rs` `save` |
-| Does `DirEntry::file_type` give `is_symlink` for a link (so that a linked folder is walked, as Zig's `DT_LNK`)? | `packs/src/lib.rs` `walk` |
-| Does `[u8]::to_ascii_lowercase` on a `u8`, `str::is_char_boundary` and `f32::to_bits` exist? | `http`, `packs`, `agent`, `moter/src/debug.rs` |
+| Question | Where | First build (the test box, 2026-12-19) |
+|---|---|---|
+| Does `Signals::new` succeed in `moter`'s `main` thread, before any thread? Does the runtime start none of its own first? | `agent/src/lib.rs` `listen` | Yes: `agent::listen` runs first in agent mode, before any thread (the agent case of `tests/api.sh` passes). |
+| Does a process-directed SIGINT reach the `signalfd` while every Rattle thread and every CUDA thread (made later, so with the mask) blocks it? | `agent/src/lib.rs` `watch` | Yes. |
+| Is calling the imports in a `fork`'s child safe in Rattle, given that the FFI README says the child "mustn't return to Rattle code" if another thread may have held a lock? The child runs only extern calls with values made before the `fork`. The fallback is `posix_spawn` with file actions and attributes (`setpgroup`, `setsigmask`, `setsigdefault`), which runs no Rattle code in the child. | `sys/src/process.rs` | No (FFI README, `library/heap/README.md`). `sys` uses `posix_spawn` now. |
+| Do `#[link_name = "ioctl"]` and `#[link_name = "open"]` work in an `unsafe extern "C"` block of a `.rs` file? | `sys/src/terminal.rs`, `sys/src/process.rs` | Yes. |
+| Can an `extern "C"` import return `()` for `_exit`, followed by `loop {}` to give `!`? | `sys/src/process.rs` `exit_now` | Yes. |
+| Does a `#[repr(C)]` struct with a `[u8; 32]` field and a `u8` before it (`Termios`) get C's padding (60 bytes)? | `sys/src/terminal.rs` | Yes. |
+| Do `static SCREEN: Mutex<Option<Screen>> = Mutex::new(None)` and `static KEYS: Mutex<Keys> = Mutex::new(Keys { typed: [0; 256], .. })` build with `const_eval = True`? | `agent/src/tui.rs` | Yes. |
+| Is `std::signal` the path of `library/std/src/signal.rt`, and is `Signal::Interrupt` matched as `Ok(Signal::Interrupt)`? | `agent/src/lib.rs` | Yes. |
+| Does `OsString::into_encoded_bytes` / `OsStr::as_encoded_bytes` exist on Rattle's types (`os/unix.rt` calls them)? Does `PathBuf::as_path().as_os_str()` reach it? | `sys/src/process.rs`, `packs/src/lib.rs`, `agent/src/lib.rs` `run`, `moter/src/serve.rs` | Yes. |
+| Does `TcpListener::bind(SocketAddrV4)` take it as `ToSocketAddrs` (`net/lookup.rt` has the impl)? Do `TcpStream::peek`, `set_write_timeout` and `AsRawFd` exist as in Rust? | `http/src/lib.rs` | Yes. |
+| Does `std::thread::Builder::new().spawn(..)` give `Err` (not abort) when refused, and does dropping its handle detach? | `http/src/lib.rs` `serve`, `agent/src/lib.rs` `listen`, `agent/src/tui.rs` | Yes. |
+| Does `http::serve`'s `fn(&T, &mut Conn)` take `Server::handle`, and is `Server: Sync` (a `Tokenizer`, and a `Mutex<Engine>` whose `Engine` holds the model's CUDA buffers and the cache, has to be `Send`)? | `moter/src/serve.rs`, `server/src/lib.rs` | Yes. |
+| Do byte-string patterns match a `&[u8]` (`match word { b"off" | b"none" => .. }`)? | `server/src/lib.rs` `effort_of` | Yes. |
+| Does `Renderer`'s and `Parser`'s single lifetime accept a mix of `&self.tok`, the request's `tools` and a local `stops` (covariance)? Does `Parser::new(.., &[], ..)` give the empty slice a long enough lifetime? | `server/src/lib.rs`, `agent/src/lib.rs` `generate` | Yes. |
+| Does `let Engine { md, cache, .. } = engine;` on a `&'e mut Engine`, then `&mut **md` and `cache.acquire(..)` annotated `&'e mut`, split the borrows as Rust's checker does? | `server/src/lib.rs` `start`, `see` | Yes. |
+| Does `format!` with width and alignment (`{:>2}`, `{:<16}`, `{:08x}`, `{:05}`) pad as Rust's does? | `packs/src/lib.rs` `show`, `server/src/lib.rs` | Yes, but `{:.N}` rounds the exact value, where Zig's `{d:.N}` rounds the fewest digits half up: `json::fixed32` and `fixed64` write mote's text. |
+| Does `std::fs::File::close` (Rattle's own method) exist as `fs/file.rt` says, and does `File::create` truncate? | `agent/src/lib.rs` `save` | Yes. |
+| Does `DirEntry::file_type` give `is_symlink` for a link (so that a linked folder is walked, as Zig's `DT_LNK`)? | `packs/src/lib.rs` `walk` | Yes. |
+| Does `[u8]::to_ascii_lowercase` on a `u8`, `str::is_char_boundary` and `f32::to_bits` exist? | `http`, `packs`, `agent`, `moter/src/debug.rs` | Yes. |
 
 ### What slices 5 and 6 assume of `//model`, `//state` and `//vision`
 
@@ -359,27 +401,27 @@ Slices 5 and 6 were written before slice 4, against mote's API in Rust naming. S
 - An image token's rows go into the streams through a pinned row and device copies (see "Latent defects").
 - `Cache` takes the model as an argument where mote kept a pointer beside the server's. A mark owns its buffers.
 - `model::logits` prints all lines after the run is over, where mote printed each as it came. The format is mote's.
-- Rope's angles use Rattle's `cos`, `sin` and `powf`, which may differ from Zig's in the last bit.
+- Rope's angles, the log-sum-exp and the sampler's weights use `zmath`, Zig's own float functions, so they are mote's to the bit.
 - Negative metadata where a count belongs is `BadMetadata`, where Zig's `@intCast` panicked.
 
 **Open questions about Rattle**, answered by the first build:
 
-| Question | Where |
-|---|---|
-| Can a child module (`program.rs`, `forward.rs`) use the crate root's private items and fields through `use crate::{..}`, as Rust allows? | `model/src/program.rs:8`, `forward.rs:6-8` |
-| Does struct update syntax (`..Mat::new(..)`, `..Lin::new()`) work, also with a non-`Copy` field (`Lin::pair: Option<Weight>`)? | `model/src/program.rs:364`, `:405` |
-| Is a slice's `rotate_right` there, and `Vec::sort_by` with a closure over `cmp` and `partial_cmp`? | `program.rs:171`, `lib.rs:842`, `lib.rs:1315`, `tests.rs:111` |
-| Does `std::thread::scope` with `move` closures over `chunks_mut` parts and shared `&[u8]`, `&[u64]` borrow-check in the dialect, and is `available_parallelism` there? | `model/src/forward.rs:43-60`, `:107-125` |
-| Does `let _ = std::thread::spawn(move || ..)` detach the thread (the guide: dropping a `JoinHandle` detaches it)? | `model/src/lib.rs:1136` |
-| Is `std::hint::black_box` there (core has `intrinsics::black_box`)? | `model/src/lib.rs:1027` |
-| Is `slice::from_raw_parts` past a slice's end, into the rest of the mapping's last page, accepted in an unproved build? Linux maps whole pages, so the bytes are there. | `model/src/lib.rs:816` |
-| Do f32 `cos`, `sin`, `powf`, `exp`, `ln`, `to_bits`, `from_bits`, `abs` and u64 `rotate_left`, `leading_zeros` have Rust's names? (`narrow.rt` has `cos`, `sin`, `powf`, `exp`, `ln`.) | `forward.rs:18`, `lib.rs:1076`, `sample.rs:36-60` |
-| Does a hand `impl std::fmt::Debug` with `write!` work, and does a nested pattern `Error::Kernels(kernels::Error::Cuda(e))` match? | `model/src/lib.rs:162` |
-| Does `[None, None, None, None]` build an array of `Option<Slot>`, which is not `Copy`? | `state/src/lib.rs:349` |
-| Does `Instant::elapsed().as_secs_f64()` exist? | `model/src/debug.rs:16` |
-| Does a generic `F: FnMut(&Line)` parameter, called with a closure that inserts into a `HashMap` it borrows, work? | `model/src/debug.rs:24`, `tests.rs:35` |
-| Do `&mut Box<Model>` and `&Box<Model>` coerce to `&mut Model` and `&Model` at a call? | `model/src/tests.rs`, `state/src/tests.rs` |
-| Are the spawned threads' 64 KiB stacks (the dialect's `Builder` minimum) and the 2 MiB foreign stack enough? The copy threads call no foreign code. | `forward.rs`, `model/BUILD.bazel` |
+| Question | Where | First build (the test box, 2026-12-19) |
+|---|---|---|
+| Can a child module (`program.rs`, `forward.rs`) use the crate root's private items and fields through `use crate::{..}`, as Rust allows? | `model/src/program.rs:8`, `forward.rs:6-8` | Yes. |
+| Does struct update syntax (`..Mat::new(..)`, `..Lin::new()`) work, also with a non-`Copy` field (`Lin::pair: Option<Weight>`)? | `model/src/program.rs:364`, `:405` | Yes. |
+| Is a slice's `rotate_right` there, and `Vec::sort_by` with a closure over `cmp` and `partial_cmp`? | `program.rs:171`, `lib.rs:842`, `lib.rs:1315`, `tests.rs:111` | Yes. |
+| Does `std::thread::scope` with `move` closures over `chunks_mut` parts and shared `&[u8]`, `&[u64]` borrow-check in the dialect, and is `available_parallelism` there? | `model/src/forward.rs:43-60`, `:107-125` | Yes. |
+| Does `let _ = std::thread::spawn(move || ..)` detach the thread (the guide: dropping a `JoinHandle` detaches it)? | `model/src/lib.rs:1136` | Yes. |
+| Is `std::hint::black_box` there (core has `intrinsics::black_box`)? | `model/src/lib.rs:1027` | Yes. |
+| Is `slice::from_raw_parts` past a slice's end, into the rest of the mapping's last page, accepted in an unproved build? Linux maps whole pages, so the bytes are there. | `model/src/lib.rs:816` | Yes. |
+| Do f32 `cos`, `sin`, `powf`, `exp`, `ln`, `to_bits`, `from_bits`, `abs` and u64 `rotate_left`, `leading_zeros` have Rust's names? (`narrow.rt` has `cos`, `sin`, `powf`, `exp`, `ln`.) | `forward.rs:18`, `lib.rs:1076`, `sample.rs:36-60` | Yes, with Rust's names, but they round correctly where Zig's (musl's) are within an ulp: `model/src/zmath.rs` ports Zig's. |
+| Does a hand `impl std::fmt::Debug` with `write!` work, and does a nested pattern `Error::Kernels(kernels::Error::Cuda(e))` match? | `model/src/lib.rs:162` | Yes. |
+| Does `[None, None, None, None]` build an array of `Option<Slot>`, which is not `Copy`? | `state/src/lib.rs:349` | Yes. |
+| Does `Instant::elapsed().as_secs_f64()` exist? | `model/src/debug.rs:16` | Yes. |
+| Does a generic `F: FnMut(&Line)` parameter, called with a closure that inserts into a `HashMap` it borrows, work? | `model/src/debug.rs:24`, `tests.rs:35` | Yes. |
+| Do `&mut Box<Model>` and `&Box<Model>` coerce to `&mut Model` and `&Model` at a call? | `model/src/tests.rs`, `state/src/tests.rs` | Yes. |
+| Are the spawned threads' 64 KiB stacks (the dialect's `Builder` minimum) and the 2 MiB foreign stack enough? The copy threads call no foreign code. | `forward.rs`, `model/BUILD.bazel` | The default stack of a spawned thread is the rule's `stack_size` (8 MiB when unlimited), not 64 KiB. |
 
 ## Latent defects found in mote
 
