@@ -28,7 +28,6 @@ genrule(
 
 rattle_library(
     name = "quant_fixtures",
-    proved = False,
     root = ":quant_fixtures_rs",
     srcs = [":quant_fixtures_rs"],
 )
@@ -46,7 +45,6 @@ genrule(
 
 rattle_library(
     name = "oracle_texts",
-    proved = False,
     root = ":oracle_texts_rs",
     srcs = [":oracle_texts_rs"],
     # The generated source uses `Vec` and `vec!`, which come with std, not core.

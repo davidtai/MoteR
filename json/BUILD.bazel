@@ -4,7 +4,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # Python's json.dumps for the chat template, and the string writer of mote's http.zig.
 rattle_library(
     name = "json",
-    proved = False,
     deps = ["@rattle//library/std"],
 )
 
@@ -12,5 +11,4 @@ rattle_test(
     name = "json_test",
     size = "small",
     crate = ":json",
-    proved = False,
 )
