@@ -9,10 +9,9 @@ cc_library(
 )
 
 # libc calls that Rattle's std lacks. Every import is in src/c.rt with its contract, which is an axiom of each
-# program above this crate (TRUST.md). `library` (dlopen and dlsym, for //cuda) is unproved: see its head comment.
+# program above this crate (TRUST.md).
 rattle_library(
     name = "sys",
     cc_deps = [":sys_c"],
-    unproved = ["library"],
     deps = ["@rattle//library/std"],
 )

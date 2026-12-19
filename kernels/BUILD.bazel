@@ -5,7 +5,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # unchanged, and are read at run time from MOTE_KERNELS or from kernels/ beside the executable, as in mote.
 rattle_library(
     name = "kernels",
-    proved = False,
     test_deps = ["//tests/fixtures:quant_fixtures"],
     deps = [
         "//cuda",
@@ -34,12 +33,12 @@ filegroup(
 # place of Rattle's default 100 KiB.
 rattle_test(
     name = "kernels_test",
+    axioms = ["cuda"],
     size = "medium",
     args = ["600"],
     cc_deps = [],
     crate = ":kernels",
     foreign_stack = 2 << 20,
-    proved = False,
     tags = [
         "local",
         "manual",

@@ -1,0 +1,13 @@
+from RattleGenerated.Prelude use ThisTarget
+mod invariants ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Some, ◌≡◌, ◌<◌, ◌≤◌
+from Rattle.cuda.crate.given use launch-fits-given
+from native.List use get_elem?
+
+-- Every index below `i` has its need within its room.
+abbrev pub launch-fits {𝓁} : launch-fits-given {𝓁, _}
+launch-fits = record {
+  loop-i = λ now. (j a b : ℕ) → j < now.i → get_elem? now.need.now j ≡ Some a → get_elem? now.room.now j ≡ Some b → a ≤ b;
+}

@@ -1,0 +1,88 @@
+//! Launches whose kernel has a stated footprint, proved to fit the buffers that they bind.
+//!
+//! A footprint is a kernel's contract: the buffer indices that it takes as its parameters, and the bytes that it may
+//! read or write from the start of what is bound at each. //kernels states one next to each kernel that it builds
+//! (`kernels/src/footprint.rs`), as a function of the macros that the kernel is compiled with, and only for a kernel
+//! whose every access is guarded by those macros, so that it holds for any grid. It is an axiom about the kernel:
+//! no proof reads the CUDA source. `dispatch_within` launches only when every bound buffer has at least that room,
+//! which is the condition of `moter_cu_launch`'s axiom.
+
+#![dialect(Rust)]
+
+use crate::{c, dim, fail, Commands};
+
+/// A launch's arguments are the device addresses of the buffers set, in the order of their indices.
+pub const MAX_ARGS: usize = 16;
+
+/// What a kernel touches (see the module's comment).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Footprint {
+    /// The indices whose buffers the kernel takes as its parameters, in order, a bit each.
+    pub uses: u32,
+    /// The bytes that it may read or write from the start of the buffer bound at each index: 0 at one it doesn't
+    /// take.
+    pub bytes: [u64; MAX_ARGS],
+}
+
+/// Whether each `need` is at most the `room` at its index.
+fn fits(need: &[u64; MAX_ARGS], room: &[u64; MAX_ARGS]) -> bool
+    ensures { result ≡ true → specs.fits need.now room.now }
+{
+    let mut i = 0;
+    while i < MAX_ARGS {
+        if need[i] > room[i] {
+            return false;
+        }
+        i += 1;
+    }
+    true
+}
+
+impl Commands {
+    /// Launches `groups` blocks of `group` threads each, per axis, if the pipeline has a footprint, the buffers set
+    /// are the ones it takes, and each has the room it needs. Otherwise prints why and launches nothing, and the
+    /// next `wait` fails, as for a launch that the driver refuses.
+    pub fn dispatch_within(&mut self, groups: [usize; 3], group: [usize; 3]) {
+        let f = match self.footprint {
+            Some(f) => f,
+            None => {
+                eprintln!("cuda launch: the kernel has no footprint");
+                self.refused();
+                return;
+            }
+        };
+        if self.set != f.uses {
+            eprintln!("cuda launch: buffers set {:#x}, the kernel takes {:#x}", self.set, f.uses);
+            self.refused();
+            return;
+        }
+        // Copies, which `start_timing` can't change.
+        let room = self.room;
+        let (args, n) = self.args();
+        if !fits(&f.bytes, &room) {
+            eprintln!("cuda launch: a buffer is smaller than the kernel's footprint (needs {:?}, has {:?})", f.bytes, room);
+            self.refused();
+            return;
+        }
+        self.start_timing();
+        let r = unsafe {
+            c::moter_cu_launch(
+                self.func.0,
+                dim(groups[0]),
+                dim(groups[1]),
+                dim(groups[2]),
+                dim(group[0]),
+                dim(group[1]),
+                dim(group[2]),
+                self.stream.0,
+                &args[..n],
+                &f.bytes,
+                &room,
+            )
+        };
+        if r != 0 {
+            fail("launch", r);
+            self.refused();
+        }
+    }
+}

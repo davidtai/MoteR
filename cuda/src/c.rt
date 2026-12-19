@@ -1,0 +1,135 @@
+//! Every foreign function that //cuda calls, with its contract: the C in `cuda/c/cuda.c`, which calls the CUDA driver
+//! API and NVRTC through the tables that `moter_cuda_open` fills. A contract here is an axiom: no proof checks it,
+//! and each program above //cuda takes it as given (TRUST.md lists them).
+//!
+//! What every axiom rests on, beyond the driver and NVRTC doing what NVIDIA documents:
+//! - A handle (`usize`) is one that the driver or NVRTC gave, or 0 for none: `Handle`'s field is private to this
+//!   crate, and it is made only from a call's result.
+//! - A `Memory` is device memory that `moter_cu_mem_alloc` gave, of its `len` bytes, with the pinned host copy that
+//!   `moter_cu_host_alloc` gave, or 0: its fields are private to this crate and set only from those results, and
+//!   only `Buffer`'s drop frees them.
+//! - A view of a host copy (`moter_host_view`) is not held while a `moter_cu_publish` or `moter_cu_fetch` of it is
+//!   in flight on the stream, as mote's order has it: write, publish, launch, fetch, wait, read. This one is not
+//!   proved (TRUST.md, "Trusted").
+//! - A launch's kernel touches only the bytes that its footprint states (`moter_cu_launch`).
+
+#![dialect(Rust)]
+
+use std::ffi::{c_int, c_uint};
+
+use crate::{F32s, F32sMut, I32s, I32sMut, Memory, U16s, U16sMut, U32s, U32sMut, U8s, U8sMut};
+
+unsafe extern "C" {
+    /// Opens libcuda and NVRTC (dlopen) and finds every function. 0, or -1 after a message on standard error.
+    pub(crate) safe fn moter_cuda_open() -> c_int;
+
+    /// The driver's text for `r`, as much of it as `text` holds: its length, or -1 if it has none.
+    pub(crate) safe fn moter_cu_error_string(r: c_int, text: &mut [u8]) -> isize;
+
+    pub(crate) safe fn moter_cu_init(flags: c_uint) -> c_int;
+    pub(crate) safe fn moter_cu_device_get(device: &mut c_int, ordinal: c_int) -> c_int;
+    /// The name, at most `name`'s length in bytes, zero byte included.
+    pub(crate) safe fn moter_cu_device_get_name(name: &mut [u8], device: c_int) -> c_int;
+    pub(crate) safe fn moter_cu_device_get_attribute(value: &mut c_int, attribute: c_int, device: c_int) -> c_int;
+    pub(crate) safe fn moter_cu_device_total_mem(bytes: &mut usize, device: c_int) -> c_int;
+    pub(crate) safe fn moter_cu_primary_ctx_retain(ctx: &mut usize, device: c_int) -> c_int;
+    pub(crate) safe fn moter_cu_ctx_set_current(ctx: usize) -> c_int;
+    pub(crate) safe fn moter_cu_stream_create(stream: &mut usize, flags: c_uint) -> c_int;
+    pub(crate) safe fn moter_cu_stream_synchronize(stream: usize) -> c_int;
+    pub(crate) safe fn moter_cu_event_create(event: &mut usize, flags: c_uint) -> c_int;
+    pub(crate) safe fn moter_cu_event_record(event: usize, stream: usize) -> c_int;
+    pub(crate) safe fn moter_cu_event_elapsed_time(ms: &mut f32, start: usize, end: usize) -> c_int;
+    pub(crate) safe fn moter_cu_mem_get_info(free: &mut usize, total: &mut usize) -> c_int;
+
+    /// `len` bytes of device memory at `p`.
+    pub(crate) safe fn moter_cu_mem_alloc(p: &mut u64, len: usize) -> c_int;
+    pub(crate) safe fn moter_cu_mem_free(m: &Memory) -> c_int;
+    /// A zeroed pinned host copy of `m.len` bytes, in `m.host`.
+    pub(crate) safe fn moter_cu_host_alloc(m: &mut Memory) -> c_int;
+    pub(crate) safe fn moter_cu_host_free(m: &Memory) -> c_int;
+
+    /// These four refuse a range that isn't inside `m` (or, for publish and fetch, a buffer with no host copy), so
+    /// they touch only `m`'s own memory: a device address past it may be another buffer, or host memory.
+    pub(crate) safe fn moter_cu_memset(m: &Memory, value: u8, len: usize, stream: usize) -> c_int;
+    pub(crate) safe fn moter_cu_publish(m: &Memory, at: usize, len: usize, stream: usize) -> c_int;
+    pub(crate) safe fn moter_cu_fetch(m: &Memory, at: usize, len: usize, stream: usize) -> c_int;
+    pub(crate) safe fn moter_cu_copy(to: &Memory, to_at: usize, from: &Memory, from_at: usize, len: usize, stream: usize) -> c_int;
+
+    /// `bytes` into `m` at 0 through pinned staging buffers of `chunk` bytes, done when it returns. `what` names the
+    /// step that failed: 0 stage, 1 event, 2 copy.
+    pub(crate) safe fn moter_cu_upload(m: &Memory, bytes: &[u8], chunk: usize, stream: usize, what: &mut c_int) -> c_int;
+
+    /// The host copy of `m` as values of `size` bytes, or an empty slice if it has none. One import a type of view,
+    /// each with the size of its type, so that the slice's length is `m.len / size` of that type.
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_u8s(m: &Memory, size: usize) -> U8s<'_>
+        requires { size ≡ 1 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_u8s_mut(m: &mut Memory, size: usize) -> U8sMut<'_>
+        requires { size ≡ 1 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_f32s(m: &Memory, size: usize) -> F32s<'_>
+        requires { size ≡ 4 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_f32s_mut(m: &mut Memory, size: usize) -> F32sMut<'_>
+        requires { size ≡ 4 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_u32s(m: &Memory, size: usize) -> U32s<'_>
+        requires { size ≡ 4 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_u32s_mut(m: &mut Memory, size: usize) -> U32sMut<'_>
+        requires { size ≡ 4 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_i32s(m: &Memory, size: usize) -> I32s<'_>
+        requires { size ≡ 4 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_i32s_mut(m: &mut Memory, size: usize) -> I32sMut<'_>
+        requires { size ≡ 4 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_u16s(m: &Memory, size: usize) -> U16s<'_>
+        requires { size ≡ 2 };
+    #[link_name = "moter_host_view"]
+    pub(crate) fn host_u16s_mut(m: &mut Memory, size: usize) -> U16sMut<'_>
+        requires { size ≡ 2 };
+
+    /// Loads the cubin `image`. The driver reads the length that the ELF header states: `image` is one that NVRTC
+    /// wrote whole, or a cache file that was renamed into place only once written whole (TRUST.md).
+    pub(crate) safe fn moter_cu_module_load(module: &mut usize, image: &[u8]) -> c_int;
+    /// The function `name` (C adds the zero byte) of `module`.
+    pub(crate) safe fn moter_cu_module_get_function(function: &mut usize, module: usize, name: &[u8]) -> c_int;
+    pub(crate) safe fn moter_cu_func_get_attribute(value: &mut c_int, attribute: c_int, function: usize) -> c_int;
+
+    /// A launch of `function` on `stream`, its parameters the device addresses `args` in order (C refuses more than
+    /// 16). `need` is the footprint of `function`'s kernel and `room` what each bound buffer has; C reads neither.
+    ///
+    /// The axiom about the kernel: `function` is the kernel of a `Pipeline` whose footprint says `need`, and the
+    /// buffers that `args` start are the ones it takes. A launch of it, at any grid, whose argument `i` starts a
+    /// range of `room` bytes of device memory at its index, touches only those ranges if `fits need room`.
+    /// `Commands::dispatch_within` proves `fits` at every launch.
+    pub(crate) fn moter_cu_launch(
+        function: usize,
+        gx: c_uint,
+        gy: c_uint,
+        gz: c_uint,
+        bx: c_uint,
+        by: c_uint,
+        bz: c_uint,
+        stream: usize,
+        args: &[u64],
+        need: &[u64; 16],
+        room: &[u64; 16],
+    ) -> c_int
+        requires { specs.fits need.now room.now };
+
+    pub(crate) safe fn moter_nvrtc_version(major: &mut c_int, minor: &mut c_int);
+    /// A program of `source` (C adds the zero byte).
+    pub(crate) safe fn moter_nvrtc_create(program: &mut usize, source: &[u8]) -> c_int;
+    pub(crate) safe fn moter_nvrtc_compile(program: usize, arch: &[u8], include: &[u8]) -> c_int;
+    pub(crate) safe fn moter_nvrtc_log_size(program: usize, size: &mut usize) -> c_int;
+    /// The log, if `log` holds all of it.
+    pub(crate) safe fn moter_nvrtc_log(program: usize, log: &mut [u8]) -> c_int;
+    pub(crate) safe fn moter_nvrtc_cubin_size(program: usize, size: &mut usize) -> c_int;
+    /// The cubin, if `cubin` holds all of it.
+    pub(crate) safe fn moter_nvrtc_cubin(program: usize, cubin: &mut [u8]) -> c_int;
+    pub(crate) safe fn moter_nvrtc_destroy(program: &mut usize) -> c_int;
+}

@@ -10,6 +10,7 @@
 //! - `Launch` is `cuda::Launch`, so that `Commands::launch` can take it.
 //! - The cache's lock is a `Mutex` around the maps, and a source is cloned out of it for the compile.
 
+mod footprint;
 #[cfg(test)]
 mod tests;
 
@@ -270,8 +271,8 @@ impl Kernels {
         Ok(())
     }
 
-    /// The pipeline of function `file` in kernels/cuda/`file`.cu under `macros`, compiled on first use.
-    /// Thread-safe.
+    /// The pipeline of function `file` in kernels/cuda/`file`.cu under `macros`, compiled on first use, with the
+    /// footprint that `footprint.rs` states for it. Thread-safe.
     pub fn get(&self, file: &str, macros: &[Macro]) -> Result<Pipeline, Error> {
         let mut key = String::from(file);
         for i in 0..macros.len() {
@@ -293,7 +294,7 @@ impl Kernels {
                 return Err(Error::Cuda(e));
             }
         };
-        let p = self.dev.pipeline(lib, file)?;
+        let p = self.dev.pipeline(lib, file, footprint::of(file, macros))?;
 
         let mut cache = self.cache.lock().unwrap();
         if let Some(q) = cache.pipelines.get(&key) {

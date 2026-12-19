@@ -1,0 +1,7 @@
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use List, Some, ◌≡◌, ◌≤◌
+from native.List use get_elem?
+
+-- Each need is at most the room at its index: the condition of a launch's axiom (src/c.rt, `moter_cu_launch`).
+abbrev pub fits : List ℕ → List ℕ → Type 0
+fits need room = (i a b : ℕ) → get_elem? need i ≡ Some a → get_elem? room i ≡ Some b → a ≤ b

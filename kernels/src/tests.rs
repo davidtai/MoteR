@@ -134,7 +134,7 @@ fn dequant_matches_cpu(ty: GgmlType) {
     c.set_pipeline(launch.pipeline);
     c.set_buffer(&w, 0, 0);
     c.set_buffer(&o, 0, 1);
-    c.dispatch(launch.groups, launch.group);
+    c.dispatch_within(launch.groups, launch.group);
     c.commit();
     dev.fetch(&o, 0, n * 4);
     c.wait().unwrap();

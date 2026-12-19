@@ -1,15 +1,23 @@
 load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
-# The CUDA driver API and NVRTC, opened with dlopen at run time (mote's src/cuda.zig and src/gpu.zig). It calls
-# through `extern "C" fn` pointers, so it names `cc_deps`, and so does every binary above it. The `static` mutex
+# The CUDA driver API and NVRTC through dlopen, with the table of their functions (c/cuda.c): a proved crate can't
+# call through a function pointer.
+cc_library(
+    name = "cuda_c",
+    srcs = ["c/cuda.c"],
+)
+
+# The CUDA driver API and NVRTC, opened with dlopen at run time (mote's src/cuda.zig and src/gpu.zig). Every import
+# is in src/c.rt with its contract, which is an axiom of each program above this crate (TRUST.md). `unstated` (the
+# launch of a kernel with no stated footprint, for //model) is unproved: see its head comment. The `static` mutex
 # that holds the device needs `const_eval`.
 rattle_library(
     name = "cuda",
-    cc_deps = [],
+    cc_deps = [":cuda_c"],
     const_eval = True,
-    proved = False,
+    unproved = ["unstated"],
     deps = [
-        "//sys",
         "@rattle//library/std",
     ],
 )

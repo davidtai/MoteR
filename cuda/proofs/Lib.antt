@@ -1,0 +1,19 @@
+from RattleGenerated.Prelude use ThisTarget
+mod proofs ⦃this_target : ThisTarget⦄ where
+
+from Prim.Native.Nat use ℕ
+from RattleGenerated.Prelude use Some, ◌≡◌, ◌<◌, ◌≤◌, ◌⊎◌, inl, inr
+from Rattle.core.specs.Lemmas.Auto use auto
+from Rattle.core.specs.Lemmas.Unsafe.Elements use at_bound
+from Rattle.cuda.crate.needs use launch-fits-returns-goal
+
+pub ruleset default_tactic = (auto)
+
+-- At the loop's end `i` is 16, the arrays' length, so no index is left.
+pub launch-fits-returns {𝓁} : launch-fits-returns-goal {𝓁}
+launch-fits-returns known _ j a b at_need at_room =
+  let cases : (j < known.loop-i.i) ⊎ (known.loop-i.i ≤ j) = omega in
+  elim cases [
+    inl below ↦ known.loop-i.invariant j a b below at_need at_room
+  | inr past ↦ absurd (omega only (at_bound _ j at_need, known.ranges.need-length, known.loop-i-test.is, past))
+  ]

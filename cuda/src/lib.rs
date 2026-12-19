@@ -17,17 +17,25 @@
 //!   only on the first. A failed host allocation or upload frees what it took, where mote leaked it.
 //! - The cache key is FNV-1a with 128 bits, and the folder is ~/.cache/moter: Rattle's library has no Wyhash.
 //! - A cubin is renamed into the cache only if it was written whole.
-//! - `dlsym` gives an address. `core::mem::transmute` turns it into an `unsafe extern "C" fn` of the function's
-//!   type, which Rattle calls through a pointer crossing (FFI README, "Callbacks and exports").
+//! - The driver's and NVRTC's functions are called through C (`c/cuda.c`), which keeps their table: a proved crate
+//!   can't call through a function pointer (FFI README, "What is proved"). Every import is in `c.rt`, with its
+//!   contract. Handles are integers, and a buffer's memory is a `Memory` that C reads.
+//! - `copy`, `zero`, `publish` and `fetch` panic on a range past the buffer's end, where mote's GPU wrote past it.
+//! - A pipeline that //kernels gives a footprint (the bytes its kernel touches in each bound buffer) launches only if
+//!   each bound buffer has that room (`Commands::dispatch_within`, proved). Others launch as in mote
+//!   (`unstated.rs`, unproved).
 //! - Metal's `Pool` and `release` do nothing on CUDA, so they are left out.
 
-use std::ffi::{c_char, c_int, c_uint, c_void, CStr, CString};
-use std::mem::transmute;
-use std::ptr;
+
+mod c;
+mod launch;
+mod unstated;
+
+use std::ffi::{c_int, c_uint};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use sys::Library;
+pub use launch::{Footprint, MAX_ARGS};
 
 /// A device address.
 pub type Dptr = u64;
@@ -44,15 +52,11 @@ const ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN: c_int = 97;
 const FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK: c_int = 0;
 /// `CU_STREAM_NON_BLOCKING`.
 const STREAM_NON_BLOCKING: c_uint = 1;
-/// `CU_EVENT_DISABLE_TIMING`.
-const EVENT_DISABLE_TIMING: c_uint = 2;
 
 /// Memory kept back from the card for what the driver and the kernels' modules take: the working set is the rest.
 const RESERVE_BYTES: usize = 768 << 20;
 /// The staging buffers of `buffer_no_copy`.
 const STAGE_CHUNK: usize = 32 << 20;
-/// A launch's arguments are the device addresses of the buffers set, in the order of their indices.
-const MAX_ARGS: usize = 16;
 
 /// Zig's error set of cuda.zig, as one enum. The message that goes with an error is printed where it happens.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,210 +79,40 @@ pub struct Macro {
     pub value: i64,
 }
 
-/// A handle that the driver or NVRTC gives (a context, stream, event, module or function). Each is used from any
-/// thread, as mote does: the driver's handles may be.
+/// A handle that the driver or NVRTC gives (a context, stream, event, module or function), or 0 for none. Each is
+/// used from any thread, as mote does: the driver's handles may be. Only this crate makes one, from a call's result,
+/// which the imports' axioms rest on.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Handle(*mut c_void);
+struct Handle(usize);
 
-unsafe impl Send for Handle {}
-unsafe impl Sync for Handle {}
-
-fn null() -> *mut c_void {
-    ptr::null_mut()
+/// Prints what failed, with the driver's text for `r`, as mote's `fail` does.
+fn fail(what: &str, r: CuResult) -> Error {
+    let mut text = [0u8; 1024];
+    let n = c::moter_cu_error_string(r, &mut text);
+    let message = if n < 0 { String::from("?") } else { String::from_utf8_lossy(&text[..n as usize]).to_string() };
+    eprintln!("cuda {}: {} ({})", what, message, r);
+    Error::CudaFailed
 }
 
-/// What the driver API gives, by exported name. mote's table also had `cuFuncSetAttribute`, `cuStreamWaitEvent` and
-/// the stream capture and graph functions, which nothing calls: they are left out, so a driver without them still
-/// works.
-struct Driver {
-    cu_init: unsafe extern "C" fn(c_uint) -> CuResult,
-    cu_device_get: unsafe extern "C" fn(*mut c_int, c_int) -> CuResult,
-    cu_device_get_name: unsafe extern "C" fn(*mut c_char, c_int, c_int) -> CuResult,
-    cu_device_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, c_int) -> CuResult,
-    cu_device_total_mem: unsafe extern "C" fn(*mut usize, c_int) -> CuResult,
-    cu_device_primary_ctx_retain: unsafe extern "C" fn(*mut *mut c_void, c_int) -> CuResult,
-    cu_ctx_set_current: unsafe extern "C" fn(*mut c_void) -> CuResult,
-    cu_mem_alloc: unsafe extern "C" fn(*mut Dptr, usize) -> CuResult,
-    cu_mem_free: unsafe extern "C" fn(Dptr) -> CuResult,
-    cu_mem_get_info: unsafe extern "C" fn(*mut usize, *mut usize) -> CuResult,
-    cu_mem_host_alloc: unsafe extern "C" fn(*mut *mut c_void, usize, c_uint) -> CuResult,
-    cu_mem_free_host: unsafe extern "C" fn(*mut c_void) -> CuResult,
-    cu_memset_d8_async: unsafe extern "C" fn(Dptr, u8, usize, *mut c_void) -> CuResult,
-    cu_memcpy_htod_async: unsafe extern "C" fn(Dptr, *const c_void, usize, *mut c_void) -> CuResult,
-    cu_memcpy_dtoh_async: unsafe extern "C" fn(*mut c_void, Dptr, usize, *mut c_void) -> CuResult,
-    cu_memcpy_dtod_async: unsafe extern "C" fn(Dptr, Dptr, usize, *mut c_void) -> CuResult,
-    cu_module_load_data: unsafe extern "C" fn(*mut *mut c_void, *const c_void) -> CuResult,
-    cu_module_get_function: unsafe extern "C" fn(*mut *mut c_void, *mut c_void, *const c_char) -> CuResult,
-    cu_func_get_attribute: unsafe extern "C" fn(*mut c_int, c_int, *mut c_void) -> CuResult,
-    cu_launch_kernel: unsafe extern "C" fn(
-        *mut c_void,
-        c_uint,
-        c_uint,
-        c_uint,
-        c_uint,
-        c_uint,
-        c_uint,
-        c_uint,
-        *mut c_void,
-        *mut *mut c_void,
-        *mut *mut c_void,
-    ) -> CuResult,
-    cu_stream_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> CuResult,
-    cu_stream_synchronize: unsafe extern "C" fn(*mut c_void) -> CuResult,
-    cu_event_create: unsafe extern "C" fn(*mut *mut c_void, c_uint) -> CuResult,
-    cu_event_record: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CuResult,
-    cu_event_synchronize: unsafe extern "C" fn(*mut c_void) -> CuResult,
-    cu_event_elapsed_time: unsafe extern "C" fn(*mut f32, *mut c_void, *mut c_void) -> CuResult,
-    cu_get_error_string: unsafe extern "C" fn(CuResult, *mut *const c_char) -> CuResult,
+fn check(what: &str, r: CuResult) -> Result<(), Error> {
+    if r != 0 {
+        return Err(fail(what, r));
+    }
+    Ok(())
 }
 
-const LIBCUDA: &str = "libcuda";
-const LIBNVRTC: &str = "libnvrtc (the CUDA toolkit)";
-
-/// The first of `names` that the loader opens.
-fn open_first(names: &[&str], what: &str) -> Result<Library, Error> {
-    for i in 0..names.len() {
-        if let Some(library) = Library::open(names[i]) {
-            return Ok(library);
-        }
-    }
-    eprintln!("{}: not found (looked for {}); is the NVIDIA driver installed?", what, names[0]);
-    Err(Error::NoCudaDevice)
-}
-
-/// The address of `name` in `library`, which is never null.
-fn symbol(library: &Library, what: &str, name: &str) -> Result<*mut c_void, Error> {
-    match library.symbol(name) {
-        Some(address) => Ok(address),
-        None => {
-            eprintln!("{}: no symbol {}", what, name);
-            Err(Error::NoCudaDevice)
-        }
-    }
-}
-
-impl Driver {
-    fn open() -> Result<Driver, Error> {
-        let l = open_first(&["libcuda.so.1", "libcuda.so"], LIBCUDA)?;
-        let w = LIBCUDA;
-        // Each address is the function of that name in the driver API, whose C type the field states. A pointer and
-        // an `extern "C" fn` are both one address, so `transmute` only retypes it.
-        unsafe {
-            Ok(Driver {
-                cu_init: transmute(symbol(&l, w, "cuInit")?),
-                cu_device_get: transmute(symbol(&l, w, "cuDeviceGet")?),
-                cu_device_get_name: transmute(symbol(&l, w, "cuDeviceGetName")?),
-                cu_device_get_attribute: transmute(symbol(&l, w, "cuDeviceGetAttribute")?),
-                cu_device_total_mem: transmute(symbol(&l, w, "cuDeviceTotalMem_v2")?),
-                cu_device_primary_ctx_retain: transmute(symbol(&l, w, "cuDevicePrimaryCtxRetain")?),
-                cu_ctx_set_current: transmute(symbol(&l, w, "cuCtxSetCurrent")?),
-                cu_mem_alloc: transmute(symbol(&l, w, "cuMemAlloc_v2")?),
-                cu_mem_free: transmute(symbol(&l, w, "cuMemFree_v2")?),
-                cu_mem_get_info: transmute(symbol(&l, w, "cuMemGetInfo_v2")?),
-                cu_mem_host_alloc: transmute(symbol(&l, w, "cuMemHostAlloc")?),
-                cu_mem_free_host: transmute(symbol(&l, w, "cuMemFreeHost")?),
-                cu_memset_d8_async: transmute(symbol(&l, w, "cuMemsetD8Async")?),
-                cu_memcpy_htod_async: transmute(symbol(&l, w, "cuMemcpyHtoDAsync_v2")?),
-                cu_memcpy_dtoh_async: transmute(symbol(&l, w, "cuMemcpyDtoHAsync_v2")?),
-                cu_memcpy_dtod_async: transmute(symbol(&l, w, "cuMemcpyDtoDAsync_v2")?),
-                cu_module_load_data: transmute(symbol(&l, w, "cuModuleLoadData")?),
-                cu_module_get_function: transmute(symbol(&l, w, "cuModuleGetFunction")?),
-                cu_func_get_attribute: transmute(symbol(&l, w, "cuFuncGetAttribute")?),
-                cu_launch_kernel: transmute(symbol(&l, w, "cuLaunchKernel")?),
-                cu_stream_create: transmute(symbol(&l, w, "cuStreamCreate")?),
-                cu_stream_synchronize: transmute(symbol(&l, w, "cuStreamSynchronize")?),
-                cu_event_create: transmute(symbol(&l, w, "cuEventCreate")?),
-                cu_event_record: transmute(symbol(&l, w, "cuEventRecord")?),
-                cu_event_synchronize: transmute(symbol(&l, w, "cuEventSynchronize")?),
-                cu_event_elapsed_time: transmute(symbol(&l, w, "cuEventElapsedTime")?),
-                cu_get_error_string: transmute(symbol(&l, w, "cuGetErrorString")?),
-            })
-        }
-    }
-
-    /// Prints what failed, with the driver's text for `r`, as mote's `fail` does.
-    fn fail(&self, what: &str, r: CuResult) -> Error {
-        let mut message: *const c_char = ptr::null();
-        unsafe { (self.cu_get_error_string)(r, &mut message) };
-        let text = if message.is_null() {
-            String::from("?")
-        } else {
-            String::from_utf8_lossy(unsafe { CStr::from_ptr(message) }.to_bytes()).to_string()
-        };
-        eprintln!("cuda {}: {} ({})", what, text, r);
-        Error::CudaFailed
-    }
-
-    fn check(&self, what: &str, r: CuResult) -> Result<(), Error> {
-        if r != 0 {
-            return Err(self.fail(what, r));
-        }
-        Ok(())
-    }
-
-    fn attribute(&self, what: &str, attribute: c_int, device: c_int) -> Result<c_int, Error> {
-        let mut value: c_int = 0;
-        self.check(what, unsafe { (self.cu_device_get_attribute)(&mut value, attribute, device) })?;
-        Ok(value)
-    }
-}
-
-/// What NVRTC gives, by exported name.
-struct Nvrtc {
-    version: unsafe extern "C" fn(*mut c_int, *mut c_int) -> c_int,
-    create_program: unsafe extern "C" fn(
-        *mut *mut c_void,
-        *const c_char,
-        *const c_char,
-        c_int,
-        *const *const c_char,
-        *const *const c_char,
-    ) -> c_int,
-    compile_program: unsafe extern "C" fn(*mut c_void, c_int, *const *const c_char) -> c_int,
-    get_program_log_size: unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int,
-    get_program_log: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
-    get_cubin_size: unsafe extern "C" fn(*mut c_void, *mut usize) -> c_int,
-    get_cubin: unsafe extern "C" fn(*mut c_void, *mut c_char) -> c_int,
-    destroy_program: unsafe extern "C" fn(*mut *mut c_void) -> c_int,
-}
-
-impl Nvrtc {
-    fn open() -> Result<Nvrtc, Error> {
-        let l = open_first(
-            &[
-                "libnvrtc.so",
-                "libnvrtc.so.13",
-                "libnvrtc.so.12",
-                "/opt/cuda/lib64/libnvrtc.so",
-                "/usr/local/cuda/lib64/libnvrtc.so",
-            ],
-            LIBNVRTC,
-        )?;
-        let w = LIBNVRTC;
-        // As in `Driver::open`: each address is NVRTC's function of that name, of the field's C type.
-        unsafe {
-            Ok(Nvrtc {
-                version: transmute(symbol(&l, w, "nvrtcVersion")?),
-                create_program: transmute(symbol(&l, w, "nvrtcCreateProgram")?),
-                compile_program: transmute(symbol(&l, w, "nvrtcCompileProgram")?),
-                get_program_log_size: transmute(symbol(&l, w, "nvrtcGetProgramLogSize")?),
-                get_program_log: transmute(symbol(&l, w, "nvrtcGetProgramLog")?),
-                get_cubin_size: transmute(symbol(&l, w, "nvrtcGetCUBINSize")?),
-                get_cubin: transmute(symbol(&l, w, "nvrtcGetCUBIN")?),
-                destroy_program: transmute(symbol(&l, w, "nvrtcDestroyProgram")?),
-            })
-        }
-    }
+fn attribute(what: &str, attribute: c_int, device: c_int) -> Result<c_int, Error> {
+    let mut value: c_int = 0;
+    check(what, c::moter_cu_device_get_attribute(&mut value, attribute, device))?;
+    Ok(value)
 }
 
 /// What mote kept in globals: made once by `Device::init`, and never freed.
 struct Shared {
-    driver: Driver,
-    nvrtc: Nvrtc,
     /// `--gpu-architecture=sm_XY`, from the device's compute capability.
-    arch_flag: CString,
+    arch_flag: String,
     /// `-I` and the CUDA toolkit's include directory (for cuda_fp16.h), as NVRTC takes it.
-    include_flag: CString,
+    include_flag: String,
     /// NVRTC's major and minor version, a part of the cache key.
     nvrtc_version: [c_int; 2],
     /// ~/.cache/moter, or `None` without a `HOME`.
@@ -290,10 +124,6 @@ struct Shared {
     /// A launch was refused since the last `wait`.
     failed: AtomicBool,
 }
-
-// The tables are addresses of code, the flags are not changed after `init`, and the counters are atomic.
-unsafe impl Send for Shared {}
-unsafe impl Sync for Shared {}
 
 /// The device, once `Device::init` has made it.
 static DEVICE: Mutex<Option<Device>> = Mutex::new(None);
@@ -318,42 +148,41 @@ impl Device {
         if let Some(d) = *slot {
             return Ok(d);
         }
-        let driver = Driver::open()?;
-        let nvrtc = Nvrtc::open()?;
-        driver.check("init", unsafe { (driver.cu_init)(0) })?;
+        if c::moter_cuda_open() != 0 {
+            return Err(Error::NoCudaDevice);
+        }
+        check("init", c::moter_cu_init(0))?;
         let mut dev: c_int = 0;
-        driver.check("device", unsafe { (driver.cu_device_get)(&mut dev, 0) })?;
+        check("device", c::moter_cu_device_get(&mut dev, 0))?;
         let mut name_buf = [0u8; 128];
-        driver.check("name", unsafe { (driver.cu_device_get_name)(name_buf.as_mut_ptr() as *mut c_char, 128, dev) })?;
-        let mut ctx = null();
-        driver.check("context", unsafe { (driver.cu_device_primary_ctx_retain)(&mut ctx, dev) })?;
-        driver.check("context", unsafe { (driver.cu_ctx_set_current)(ctx) })?;
-        let mut stream = null();
-        driver.check("stream", unsafe { (driver.cu_stream_create)(&mut stream, STREAM_NON_BLOCKING) })?;
-        let sms = driver.attribute("sms", ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)?;
-        let major = driver.attribute("major", ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev)?;
-        let minor = driver.attribute("minor", ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev)?;
-        let shared_optin = driver.attribute("shared", ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev)?;
+        check("name", c::moter_cu_device_get_name(&mut name_buf, dev))?;
+        let mut ctx: usize = 0;
+        check("context", c::moter_cu_primary_ctx_retain(&mut ctx, dev))?;
+        check("context", c::moter_cu_ctx_set_current(ctx))?;
+        let mut stream: usize = 0;
+        check("stream", c::moter_cu_stream_create(&mut stream, STREAM_NON_BLOCKING))?;
+        let sms = attribute("sms", ATTRIBUTE_MULTIPROCESSOR_COUNT, dev)?;
+        let major = attribute("major", ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR, dev)?;
+        let minor = attribute("minor", ATTRIBUTE_COMPUTE_CAPABILITY_MINOR, dev)?;
+        let shared_optin = attribute("shared", ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, dev)?;
         let mut total: usize = 0;
-        driver.check("memory", unsafe { (driver.cu_device_total_mem)(&mut total, dev) })?;
+        check("memory", c::moter_cu_device_total_mem(&mut total, dev))?;
         let (mut nvrtc_major, mut nvrtc_minor): (c_int, c_int) = (0, 0);
-        unsafe { (nvrtc.version)(&mut nvrtc_major, &mut nvrtc_minor) };
+        c::moter_nvrtc_version(&mut nvrtc_major, &mut nvrtc_minor);
         let arch_flag = format!("--gpu-architecture=sm_{}{}", major, minor);
         let include_flag = find_include();
         let timing = if std::env::var_os("MOTE_PROFILE").is_some() {
-            let mut events = [null(), null()];
+            let mut events: [usize; 2] = [0, 0];
             for i in 0..2 {
-                driver.check("event", unsafe { (driver.cu_event_create)(&mut events[i], 0) })?;
+                check("event", c::moter_cu_event_create(&mut events[i], 0))?;
             }
             Some([Handle(events[0]), Handle(events[1])])
         } else {
             None
         };
         let shared: &'static Shared = Box::leak(Box::new(Shared {
-            driver,
-            nvrtc,
-            arch_flag: CString::new(arch_flag.into_bytes()).unwrap(),
-            include_flag: CString::new(include_flag.into_bytes()).unwrap(),
+            arch_flag,
+            include_flag,
             nvrtc_version: [nvrtc_major, nvrtc_minor],
             cache_dir: cache_dir(),
             timing,
@@ -375,14 +204,10 @@ impl Device {
         Ok(d)
     }
 
-    fn driver(&self) -> &'static Driver {
-        &self.shared.driver
-    }
-
     /// Makes this device's context current on the calling thread: a thread other than the one that made the
     /// device has none.
     pub fn bind(&self) {
-        unsafe { (self.driver().cu_ctx_set_current)(self.ctx.0) };
+        c::moter_cu_ctx_set_current(self.ctx.0);
     }
 
     pub fn name(&self) -> &str {
@@ -432,47 +257,39 @@ impl Device {
         self.bind();
         let mut free: usize = 0;
         let mut total: usize = 0;
-        unsafe { (self.driver().cu_mem_get_info)(&mut free, &mut total) };
+        c::moter_cu_mem_get_info(&mut free, &mut total);
         free
     }
 
     /// Zero-filled device memory.
     pub fn buffer(&self, len: usize) -> Result<Buffer, Error> {
         let b = self.raw(len)?;
-        let d = self.driver();
-        d.check("memset", unsafe { (d.cu_memset_d8_async)(b.id, 0, b.len, self.stream.0) })?;
-        d.check("memset", unsafe { (d.cu_stream_synchronize)(self.stream.0) })?;
+        check("memset", c::moter_cu_memset(&b.mem, 0, b.mem.len, self.stream.0))?;
+        check("memset", c::moter_cu_stream_synchronize(self.stream.0))?;
         Ok(b)
     }
 
     fn raw(&self, len: usize) -> Result<Buffer, Error> {
         self.bind();
-        let d = self.driver();
         let len = if len < 16 { 16 } else { len };
         let mut p: Dptr = 0;
-        let r = unsafe { (d.cu_mem_alloc)(&mut p, len) };
+        let r = c::moter_cu_mem_alloc(&mut p, len);
         if r != 0 {
             if r == CUDA_ERROR_OUT_OF_MEMORY {
                 return Err(Error::OutOfMemory);
             }
-            return Err(d.fail("alloc", r));
+            return Err(fail("alloc", r));
         }
         self.shared.allocated.fetch_add(len, Ordering::Relaxed);
-        Ok(Buffer { shared: self.shared, ctx: self.ctx, id: p, len, host: ptr::null_mut() })
+        Ok(Buffer { shared: self.shared, ctx: self.ctx, mem: Memory { id: p, len, host: 0 } })
     }
 
     /// A zeroed device buffer with a pinned copy beside it, which the host reads and writes (`bytes`, `f32s`, ..):
     /// `publish` sends what it wrote and `fetch` brings back what a kernel did.
     pub fn host_buffer(&self, len: usize) -> Result<Buffer, Error> {
         let mut b = self.buffer(len)?;
-        let d = self.driver();
-        let mut h = null();
-        d.check("host alloc", unsafe { (d.cu_mem_host_alloc)(&mut h, b.len, 0) })?;
-        b.host = h as *mut u8;
-        let bytes = b.bytes_mut();
-        for i in 0..bytes.len() {
-            bytes[i] = 0;
-        }
+        // The host copy is zeroed by C.
+        check("host alloc", c::moter_cu_host_alloc(&mut b.mem))?;
         Ok(b)
     }
 
@@ -480,44 +297,12 @@ impl Device {
     /// through pinned staging buffers, a chunk transferring while the next is copied in.
     pub fn buffer_no_copy(&self, bytes: &[u8]) -> Result<Buffer, Error> {
         let b = self.raw(bytes.len())?;
-        let mut stage = [null(), null()];
-        let mut done = [null(), null()];
-        let copied = self.stage_in(&b, bytes, &mut stage, &mut done);
-        let d = self.driver();
-        for i in 0..2 {
-            if !stage[i].is_null() {
-                unsafe { (d.cu_mem_free_host)(stage[i]) };
-            }
+        let mut what: c_int = 0;
+        let r = c::moter_cu_upload(&b.mem, bytes, STAGE_CHUNK, self.stream.0, &mut what);
+        if r != 0 {
+            return Err(fail(if what == 0 { "stage" } else if what == 1 { "event" } else { "copy" }, r));
         }
-        copied?;
         Ok(b)
-    }
-
-    /// The copy of `buffer_no_copy`, into staging buffers that it allocates in `stage`.
-    fn stage_in(&self, b: &Buffer, bytes: &[u8], stage: &mut [*mut c_void; 2], done: &mut [*mut c_void; 2]) -> Result<(), Error> {
-        let d = self.driver();
-        for i in 0..2 {
-            d.check("stage", unsafe { (d.cu_mem_host_alloc)(&mut stage[i], STAGE_CHUNK, 0) })?;
-            d.check("event", unsafe { (d.cu_event_create)(&mut done[i], EVENT_DISABLE_TIMING) })?;
-        }
-        let mut at: usize = 0;
-        let mut i: usize = 0;
-        while at < bytes.len() {
-            let n = if bytes.len() - at < STAGE_CHUNK { bytes.len() - at } else { STAGE_CHUNK };
-            let s = i % 2;
-            if i >= 2 {
-                d.check("event", unsafe { (d.cu_event_synchronize)(done[s]) })?;
-            }
-            // The staging buffer has STAGE_CHUNK bytes, and the event above says that its last copy is done.
-            let staged = unsafe { std::slice::from_raw_parts_mut(stage[s] as *mut u8, n) };
-            staged.copy_from_slice(&bytes[at..at + n]);
-            let to = b.id + at as Dptr;
-            d.check("copy", unsafe { (d.cu_memcpy_htod_async)(to, stage[s] as *const c_void, n, self.stream.0) })?;
-            d.check("event", unsafe { (d.cu_event_record)(done[s], self.stream.0) })?;
-            at += n;
-            i += 1;
-        }
-        d.check("copy", unsafe { (d.cu_stream_synchronize)(self.stream.0) })
     }
 
     /// Bytes [off, off + len) of the host copy of `b` to the device, in order with the launches.
@@ -525,9 +310,8 @@ impl Device {
         if len == 0 {
             return;
         }
-        assert!(!b.host.is_null() && off + len <= b.len, "publish: not a host buffer, or past its end");
-        let from = unsafe { b.host.add(off) } as *const c_void;
-        unsafe { (self.driver().cu_memcpy_htod_async)(b.id + off as Dptr, from, len, self.stream.0) };
+        assert!(b.mem.host != 0 && off <= b.mem.len && len <= b.mem.len - off, "publish: not a host buffer, or past its end");
+        c::moter_cu_publish(&b.mem, off, len, self.stream.0);
     }
 
     /// Bytes [off, off + len) of the device copy of `b` to the host, in order with the launches: valid once `wait`
@@ -536,9 +320,8 @@ impl Device {
         if len == 0 {
             return;
         }
-        assert!(!b.host.is_null() && off + len <= b.len, "fetch: not a host buffer, or past its end");
-        let to = unsafe { b.host.add(off) } as *mut c_void;
-        unsafe { (self.driver().cu_memcpy_dtoh_async)(to, b.id + off as Dptr, len, self.stream.0) };
+        assert!(b.mem.host != 0 && off <= b.mem.len && len <= b.mem.len - off, "fetch: not a host buffer, or past its end");
+        c::moter_cu_fetch(&b.mem, off, len, self.stream.0);
     }
 
     /// Compiles `source` with integer preprocessor macros. `diag` receives the compiler's message on failure.
@@ -568,49 +351,34 @@ impl Device {
             }
         }
         if image.is_empty() {
-            text.push(0);
             image = self.compile(&text, diag)?;
             if let Some(p) = &path {
                 write_file_atomic(p, &image);
             }
         }
         self.bind();
-        let d = self.driver();
-        let mut module = null();
-        d.check("module", unsafe { (d.cu_module_load_data)(&mut module, image.as_ptr() as *const c_void) })?;
+        let mut module: usize = 0;
+        check("module", c::moter_cu_module_load(&mut module, &image))?;
         Ok(Module(Handle(module)))
     }
 
-    /// The cubin of `source`, which ends with its zero byte.
+    /// The cubin of `source` (C adds its zero byte).
     fn compile(&self, source: &[u8], diag: &mut String) -> Result<Vec<u8>, Error> {
-        let n = &self.shared.nvrtc;
-        let mut program = null();
-        let name = b"kernel.cu\0";
-        let made = unsafe {
-            (n.create_program)(&mut program, source.as_ptr() as *const c_char, name.as_ptr() as *const c_char, 0, ptr::null(), ptr::null())
-        };
-        if made != 0 {
+        let mut program: usize = 0;
+        if c::moter_nvrtc_create(&mut program, source) != 0 {
             return Err(Error::KernelCompileFailed);
         }
         let image = self.compile_program(program, diag);
-        unsafe { (n.destroy_program)(&mut program) };
+        c::moter_nvrtc_destroy(&mut program);
         image
     }
 
-    fn compile_program(&self, program: *mut c_void, diag: &mut String) -> Result<Vec<u8>, Error> {
-        let n = &self.shared.nvrtc;
-        let options: [*const c_char; 5] = [
-            self.shared.arch_flag.as_bytes_with_nul().as_ptr() as *const c_char,
-            b"--std=c++17\0".as_ptr() as *const c_char,
-            self.shared.include_flag.as_bytes_with_nul().as_ptr() as *const c_char,
-            b"-default-device\0".as_ptr() as *const c_char,
-            b"--fmad=true\0".as_ptr() as *const c_char,
-        ];
-        if unsafe { (n.compile_program)(program, options.len() as c_int, options.as_ptr()) } != 0 {
+    fn compile_program(&self, program: usize, diag: &mut String) -> Result<Vec<u8>, Error> {
+        if c::moter_nvrtc_compile(program, self.shared.arch_flag.as_bytes(), self.shared.include_flag.as_bytes()) != 0 {
             let mut size: usize = 0;
-            unsafe { (n.get_program_log_size)(program, &mut size) };
+            c::moter_nvrtc_log_size(program, &mut size);
             let mut log = vec![0u8; size + 1];
-            unsafe { (n.get_program_log)(program, log.as_mut_ptr() as *mut c_char) };
+            c::moter_nvrtc_log(program, &mut log);
             // The log's size counts its zero byte.
             let mut end = size;
             while end > 0 && log[end - 1] == 0 {
@@ -620,51 +388,62 @@ impl Device {
             return Err(Error::KernelCompileFailed);
         }
         let mut size: usize = 0;
-        if unsafe { (n.get_cubin_size)(program, &mut size) } != 0 || size == 0 {
+        if c::moter_nvrtc_cubin_size(program, &mut size) != 0 || size == 0 {
             return Err(Error::KernelCompileFailed);
         }
         let mut image = vec![0u8; size];
-        unsafe { (n.get_cubin)(program, image.as_mut_ptr() as *mut c_char) };
+        c::moter_nvrtc_cubin(program, &mut image);
         Ok(image)
     }
 
-    /// The function `function` of a library, with what a launch needs to know of it.
-    pub fn pipeline(&self, lib: Module, function: &str) -> Result<Pipeline, Error> {
+    /// The function `function` of a library, with what a launch needs to know of it. `footprint` is what its
+    /// kernel touches, as //kernels states it, or `None` where nothing states it.
+    pub fn pipeline(&self, lib: Module, function: &str, footprint: Option<Footprint>) -> Result<Pipeline, Error> {
         self.bind();
-        let d = self.driver();
-        let name = match CString::new(function.as_bytes().to_vec()) {
-            Ok(name) => name,
-            Err(_) => return Err(Error::KernelFunctionMissing),
-        };
-        let mut f = null();
-        if unsafe { (d.cu_module_get_function)(&mut f, lib.0 .0, name.as_bytes_with_nul().as_ptr() as *const c_char) } != 0 {
+        let name = function.as_bytes();
+        for i in 0..name.len() {
+            if name[i] == 0 {
+                return Err(Error::KernelFunctionMissing);
+            }
+        }
+        let mut f: usize = 0;
+        if c::moter_cu_module_get_function(&mut f, lib.0 .0, name) != 0 {
             return Err(Error::KernelFunctionMissing);
         }
         let mut max_threads: c_int = 0;
-        d.check("attribute", unsafe { (d.cu_func_get_attribute)(&mut max_threads, FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, f) })?;
+        check("attribute", c::moter_cu_func_get_attribute(&mut max_threads, FUNC_ATTRIBUTE_MAX_THREADS_PER_BLOCK, f))?;
         // Every buffer may be written: nothing tells the host which, and a launch is ordered after the one before.
-        Ok(Pipeline { id: Handle(f), writes: u32::MAX, max_threads: max_threads as u32 })
+        Ok(Pipeline { id: Handle(f), writes: u32::MAX, max_threads: max_threads as u32, footprint })
     }
 
     /// `len` bytes of `to` at `to_at` = those of `from` at `from_at`, on the GPU.
     pub fn copy(&self, to: &Buffer, to_at: usize, from: &Buffer, from_at: usize, len: usize) {
+        assert!(to_at <= to.mem.len && len <= to.mem.len - to_at && from_at <= from.mem.len && len <= from.mem.len - from_at, "copy: past a buffer's end");
         self.bind();
-        let d = self.driver();
-        unsafe { (d.cu_memcpy_dtod_async)(to.id + to_at as Dptr, from.id + from_at as Dptr, len, self.stream.0) };
-        unsafe { (d.cu_stream_synchronize)(self.stream.0) };
+        c::moter_cu_copy(&to.mem, to_at, &from.mem, from_at, len, self.stream.0);
+        c::moter_cu_stream_synchronize(self.stream.0);
     }
 
     /// The first `len` bytes of b = 0, on the GPU.
     pub fn zero(&self, b: &Buffer, len: usize) {
+        assert!(len <= b.mem.len, "zero: past the buffer's end");
         self.bind();
-        let d = self.driver();
-        unsafe { (d.cu_memset_d8_async)(b.id, 0, len, self.stream.0) };
-        unsafe { (d.cu_stream_synchronize)(self.stream.0) };
+        c::moter_cu_memset(&b.mem, 0, len, self.stream.0);
+        c::moter_cu_stream_synchronize(self.stream.0);
     }
 
     pub fn commands(&self) -> Commands {
         self.bind();
-        Commands { shared: self.shared, stream: self.stream, func: Handle(null()), addr: [0; MAX_ARGS], set: 0, started: false }
+        Commands {
+            shared: self.shared,
+            stream: self.stream,
+            func: Handle(0),
+            footprint: None,
+            addr: [0; MAX_ARGS],
+            room: [0; MAX_ARGS],
+            set: 0,
+            started: false,
+        }
     }
 
     /// `commands` whose launches may run alongside each other: the stream runs them in order, which is one way of
@@ -748,9 +527,61 @@ impl Fnv128 {
     }
 }
 
+
 /// A compiled library (a CUDA module). It lives as long as the process, as in mote.
 #[derive(Clone, Copy)]
 pub struct Module(Handle);
+
+/// What C reads of a buffer: device memory that `moter_cu_mem_alloc` gave, its length, and the pinned host copy
+/// that `moter_cu_host_alloc` gave, or 0. Only this crate sets the fields, from those results.
+#[repr(C)]
+struct Memory {
+    id: Dptr,
+    len: usize,
+    host: usize,
+}
+
+/// Views of a host copy, as C returns them: one field, a slice.
+#[repr(C)]
+struct U8s<'a> {
+    values: &'a [u8],
+}
+#[repr(C)]
+struct U8sMut<'a> {
+    values: &'a mut [u8],
+}
+#[repr(C)]
+struct F32s<'a> {
+    values: &'a [f32],
+}
+#[repr(C)]
+struct F32sMut<'a> {
+    values: &'a mut [f32],
+}
+#[repr(C)]
+struct U32s<'a> {
+    values: &'a [u32],
+}
+#[repr(C)]
+struct U32sMut<'a> {
+    values: &'a mut [u32],
+}
+#[repr(C)]
+struct I32s<'a> {
+    values: &'a [i32],
+}
+#[repr(C)]
+struct I32sMut<'a> {
+    values: &'a mut [i32],
+}
+#[repr(C)]
+struct U16s<'a> {
+    values: &'a [u16],
+}
+#[repr(C)]
+struct U16sMut<'a> {
+    values: &'a mut [u16],
+}
 
 /// Device memory, and for a `host_buffer` a pinned copy beside it. It is freed on drop, which has to come after its
 /// last launch has finished.
@@ -758,101 +589,89 @@ pub struct Buffer {
     shared: &'static Shared,
     /// The device's context, which `drop` makes current: a drop may come on any thread.
     ctx: Handle,
-    id: Dptr,
-    len: usize,
-    /// The pinned copy, or null.
-    host: *mut u8,
+    mem: Memory,
 }
-
-// The pinned copy is the buffer's own, and lent only through `&self` and `&mut self`.
-unsafe impl Send for Buffer {}
-unsafe impl Sync for Buffer {}
 
 impl Buffer {
     pub fn len(&self) -> usize {
-        self.len
+        self.mem.len
     }
 
     /// The device address.
     pub fn address(&self) -> Dptr {
-        self.id
+        self.mem.id
     }
 
     /// What `==` on two buffers asks: the same device memory.
     pub fn key(&self) -> usize {
-        self.id as usize
+        self.mem.id as usize
     }
 
     /// Whether this is a `host_buffer`.
     pub fn has_host_copy(&self) -> bool {
-        !self.host.is_null()
+        self.mem.host != 0
     }
 
     /// The host copy of a `host_buffer`.
     pub fn bytes(&self) -> &[u8] {
-        assert!(!self.host.is_null(), "not a host buffer");
-        unsafe { std::slice::from_raw_parts(self.host, self.len) }
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_u8s(&self.mem, 1) }.values
     }
 
     pub fn bytes_mut(&mut self) -> &mut [u8] {
-        assert!(!self.host.is_null(), "not a host buffer");
-        unsafe { std::slice::from_raw_parts_mut(self.host, self.len) }
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_u8s_mut(&mut self.mem, 1) }.values
     }
 
-    /// The host copy as values of `T`, which cuMemHostAlloc aligns to a page. Zig's `as(T)`.
-    fn view<T: Copy>(&self) -> &[T] {
-        assert!(!self.host.is_null(), "not a host buffer");
-        unsafe { std::slice::from_raw_parts(self.host as *const T, self.len / std::mem::size_of::<T>()) }
-    }
-
-    fn view_mut<T: Copy>(&mut self) -> &mut [T] {
-        assert!(!self.host.is_null(), "not a host buffer");
-        unsafe { std::slice::from_raw_parts_mut(self.host as *mut T, self.len / std::mem::size_of::<T>()) }
-    }
-
+    /// The host copy as values, which cuMemHostAlloc aligns to a page. Zig's `as(T)`.
     pub fn f32s(&self) -> &[f32] {
-        self.view::<f32>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_f32s(&self.mem, 4) }.values
     }
 
     pub fn f32s_mut(&mut self) -> &mut [f32] {
-        self.view_mut::<f32>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_f32s_mut(&mut self.mem, 4) }.values
     }
 
     pub fn u32s(&self) -> &[u32] {
-        self.view::<u32>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_u32s(&self.mem, 4) }.values
     }
 
     pub fn u32s_mut(&mut self) -> &mut [u32] {
-        self.view_mut::<u32>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_u32s_mut(&mut self.mem, 4) }.values
     }
 
     pub fn i32s(&self) -> &[i32] {
-        self.view::<i32>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_i32s(&self.mem, 4) }.values
     }
 
     pub fn i32s_mut(&mut self) -> &mut [i32] {
-        self.view_mut::<i32>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_i32s_mut(&mut self.mem, 4) }.values
     }
 
     /// Halfs, as their bits: Rattle has no `f16`.
     pub fn u16s(&self) -> &[u16] {
-        self.view::<u16>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_u16s(&self.mem, 2) }.values
     }
 
     pub fn u16s_mut(&mut self) -> &mut [u16] {
-        self.view_mut::<u16>()
+        assert!(self.mem.host != 0, "not a host buffer");
+        unsafe { c::host_u16s_mut(&mut self.mem, 2) }.values
     }
 }
 
 impl Drop for Buffer {
     fn drop(&mut self) {
-        let d = &self.shared.driver;
-        unsafe { (d.cu_ctx_set_current)(self.ctx.0) };
-        if !self.host.is_null() {
-            unsafe { (d.cu_mem_free_host)(self.host as *mut c_void) };
-        }
-        unsafe { (d.cu_mem_free)(self.id) };
-        self.shared.allocated.fetch_sub(self.len, Ordering::Relaxed);
+        c::moter_cu_ctx_set_current(self.ctx.0);
+        c::moter_cu_host_free(&self.mem);
+        c::moter_cu_mem_free(&self.mem);
+        self.shared.allocated.fetch_sub(self.mem.len, Ordering::Relaxed);
     }
 }
 
@@ -862,6 +681,8 @@ pub struct Pipeline {
     /// The buffer indices its function may write, a bit each.
     pub writes: u32,
     max_threads: u32,
+    /// What its kernel touches, if //kernels states it.
+    footprint: Option<Footprint>,
 }
 
 impl Pipeline {
@@ -890,7 +711,10 @@ pub struct Commands {
     shared: &'static Shared,
     stream: Handle,
     func: Handle,
+    footprint: Option<Footprint>,
+    /// The device address bound at each index, and the bytes from there to the end of its buffer.
     addr: [Dptr; MAX_ARGS],
+    room: [u64; MAX_ARGS],
     set: u32,
     started: bool,
 }
@@ -898,23 +722,20 @@ pub struct Commands {
 impl Commands {
     pub fn set_pipeline(&mut self, p: Pipeline) {
         self.func = p.id;
+        self.footprint = p.footprint;
         self.set = 0;
+        self.room = [0; MAX_ARGS];
     }
 
+    /// Binds `b` from `offset` on at `index`. An offset past its end leaves no room there.
     pub fn set_buffer(&mut self, b: &Buffer, offset: usize, index: usize) {
-        self.addr[index] = b.id + offset as Dptr;
+        self.addr[index] = b.mem.id + offset as Dptr;
+        self.room[index] = if offset <= b.mem.len { (b.mem.len - offset) as u64 } else { 0 };
         self.set |= 1u32 << index;
     }
 
-    /// `groups` blocks of `group` threads each, per axis.
-    pub fn dispatch(&mut self, groups: [usize; 3], group: [usize; 3]) {
-        let d = &self.shared.driver;
-        if let Some(ev) = self.shared.timing {
-            if !self.started {
-                self.started = true;
-                unsafe { (d.cu_event_record)(ev[0].0, self.stream.0) };
-            }
-        }
+    /// The device addresses of the buffers set, in the order of their indices: a launch's arguments.
+    fn args(&self) -> ([Dptr; MAX_ARGS], usize) {
         let mut args: [Dptr; MAX_ARGS] = [0; MAX_ARGS];
         let mut n = 0;
         let mut bits = self.set;
@@ -923,45 +744,31 @@ impl Commands {
             n += 1;
             bits &= bits - 1;
         }
-        // cuLaunchKernel takes the address of each argument.
-        let mut ptrs: [*mut c_void; MAX_ARGS] = [null(); MAX_ARGS];
-        let base = args.as_mut_ptr();
-        for i in 0..n {
-            ptrs[i] = unsafe { base.add(i) } as *mut c_void;
+        (args, n)
+    }
+
+    /// The first launch since `commit` starts the profile's clock.
+    fn start_timing(&mut self) {
+        if let Some(ev) = self.shared.timing {
+            if !self.started {
+                self.started = true;
+                c::moter_cu_event_record(ev[0].0, self.stream.0);
+            }
         }
-        let r = unsafe {
-            (d.cu_launch_kernel)(
-                self.func.0,
-                dim(groups[0]),
-                dim(groups[1]),
-                dim(groups[2]),
-                dim(group[0]),
-                dim(group[1]),
-                dim(group[2]),
-                0,
-                self.stream.0,
-                ptrs.as_mut_ptr(),
-                ptr::null_mut(),
-            )
-        };
-        if r != 0 {
-            d.fail("launch", r);
-            self.shared.failed.store(true, Ordering::Relaxed);
-        }
+    }
+
+    /// Notes a launch that the driver or the footprint refused: `wait` then fails.
+    fn refused(&self) {
+        self.shared.failed.store(true, Ordering::Relaxed);
     }
 
     /// The launches after this one wait for those before it: the stream's order already says so.
     pub fn barrier(&mut self) {}
 
-    pub fn launch(&mut self, l: &Launch) {
-        self.set_pipeline(l.pipeline);
-        self.dispatch(l.groups, l.group);
-    }
-
     /// The launches so far are all there is to run.
     pub fn commit(&mut self) {
         if let Some(ev) = self.shared.timing {
-            unsafe { (self.shared.driver.cu_event_record)(ev[1].0, self.stream.0) };
+            c::moter_cu_event_record(ev[1].0, self.stream.0);
         }
     }
 
@@ -972,12 +779,12 @@ impl Commands {
             None => return 0.0,
         };
         let mut ms: f32 = 0.0;
-        unsafe { (self.shared.driver.cu_event_elapsed_time)(&mut ms, ev[0].0, ev[1].0) };
+        c::moter_cu_event_elapsed_time(&mut ms, ev[0].0, ev[1].0);
         ms as f64 / 1000.0
     }
 
     pub fn wait(&self) -> Result<(), Error> {
-        self.shared.driver.check("stream", unsafe { (self.shared.driver.cu_stream_synchronize)(self.stream.0) })?;
+        check("stream", c::moter_cu_stream_synchronize(self.stream.0))?;
         if self.shared.failed.swap(false, Ordering::Relaxed) {
             return Err(Error::GpuCommandFailed);
         }

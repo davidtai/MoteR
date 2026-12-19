@@ -1,6 +1,6 @@
 //! The libc calls that Rattle's std doesn't have. This crate is the one owner of mote's `extern "C"` imports.
 //!
-//! - A read-only file mapping, for the GGUF reader, and `dlopen` and `dlsym`, for the CUDA driver and NVRTC.
+//! - A read-only file mapping, for the GGUF reader. (//cuda opens the CUDA driver and NVRTC in its own C.)
 //!
 //! Every import is in `c.rt`, with its contract, and the C that some of them need is in `c/sys.c`.
 //! - Raw reads and writes of a descriptor, `poll` and `isatty`: mote's `os.writeAll`, its key and line reads and
@@ -10,11 +10,9 @@
 //!   start a process.
 //! - `statvfs`, for the free space a download needs.
 
-mod library;
 mod process;
 pub mod terminal;
 
-pub use library::Library;
 pub use process::{exit_code, exit_now, run, Child};
 pub use terminal::{window_size, Termios};
 
