@@ -21,7 +21,8 @@ main=$!
 # A second server without the MTP head, on the next port: what its drafts must not change.
 $moter "$model" --no-agent --port $((port + 1)) --ctx $ctx --no-mtp >/tmp/moter-api-test-plain.log 2>&1 &
 plain=$!
-trap "kill $main $plain 2>/dev/null" EXIT
+# `|| true`: in sh the trap's status is the script's, and the servers have ended by then on a pass.
+trap "kill $main $plain 2>/dev/null || true" EXIT
 curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
 curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$((port + 1))/health"
 python3 -I tests/api.py $port $ctx /tmp/moter-api-test.log
