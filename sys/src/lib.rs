@@ -43,6 +43,10 @@ pub struct Mapping {
     len: usize,
 }
 
+// The pages are read-only and owned by the mapping, so any thread may read them, as mote's threads did.
+unsafe impl Send for Mapping {}
+unsafe impl Sync for Mapping {}
+
 impl Mapping {
     /// Maps the first `len` bytes of `file`. `None` if Linux refuses, as it does for `len == 0`.
     pub fn read_only(file: &File, len: usize) -> Option<Mapping> {
@@ -78,6 +82,10 @@ const RTLD_NOW: c_int = 2;
 pub struct Library {
     handle: *mut c_void,
 }
+
+// `dlsym` may be called from any thread, and nothing closes the handle.
+unsafe impl Send for Library {}
+unsafe impl Sync for Library {}
 
 impl Library {
     /// `dlopen(path, RTLD_NOW)`. `None` if the loader can't find or load it, or if `path` holds a zero byte.
