@@ -944,6 +944,10 @@ fn alloc_scratch(dev: Device, file: &gguf::File, hp: &Hparams, r: usize, ctx: us
             widest = t.elems() as usize;
         }
     }
+    // The MTP head's input a token: an [embedding | stream] row of 2 dim for each stream. Its gemm quantizes
+    // these rows into qx, so qx holds the wider of a stream row and a head row (mote 9958d8b had streams only).
+    let head_in = hp.hc * 2 * hp.dim;
+    let qx_row = if hp.mtp { core::cmp::max(streams, head_in) } else { streams };
     let f = |floats: usize| dev.buffer(floats * 4);
     Ok(Scratch {
         h: f(r * streams)?,
@@ -968,7 +972,7 @@ fn alloc_scratch(dev: Device, file: &gguf::File, hp: &Hparams, r: usize, ctx: us
         route: f(r * hp.experts)?,
         pick: f(r * hp.picks * 2)?,
         xq: dev.buffer(XQ_BYTES)?,
-        qx: dev.buffer(r * (streams / 32) * 48)?,
+        qx: dev.buffer(r * (qx_row / 32) * 48)?,
         qh: dev.buffer(r * hp.picks * (hp.ffn / 32) * 48)?,
         shared_gate: f(r)?,
         sh_gate: f(r * hp.shared_ffn)?,
@@ -986,7 +990,7 @@ fn alloc_scratch(dev: Device, file: &gguf::File, hp: &Hparams, r: usize, ctx: us
         gn: f(r * streams)?,
         logits: dev.host_buffer(MAX_ROWS * hp.vocab * 4)?,
         stats: dev.host_buffer(MAX_ROWS * 2 * ((hp.vocab + CHUNK - 1) / CHUNK) * 4)?,
-        eh: dev.buffer(if hp.mtp { r * hp.hc * 2 * hp.dim * 2 } else { 16 })?,
+        eh: dev.buffer(if hp.mtp { r * head_in * 2 } else { 16 })?,
         xh: dev.buffer(r * hp.dim * 2)?,
         ah: dev.buffer(r * streams * 2)?,
         wh: dev.buffer(widest * 2)?,
