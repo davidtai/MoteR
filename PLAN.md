@@ -221,6 +221,63 @@ The slice-1 code depends on these points. The first box build answers them.
 | Does `&quant_fixtures::Q4_0` coerce from `&[u8; N]` to `&'static [u8]` in a `match` arm? | `kernels/src/tests.rs` `fixture` |
 | Does `libcuda.so` of the CUDA 13.2 driver still export `cuEventElapsedTime`, `cuDeviceTotalMem_v2` and the other names of mote's table? mote uses the same names. | `cuda/src/lib.rs` `Driver::open` |
 
+### Slice 4 (`//model`, `//state`, `//vision`)
+
+**The API that `//moter` and `//server` call.** mote's names in Rust naming, with these signatures:
+
+| Item | Signature |
+|---|---|
+| `model::Model::load` | `fn load(path: &str, ctx: Option<usize>, mtp: bool, ple: Option<&str>, fit: Fit) -> Result<Box<Model>, Error>` |
+| `Model::warm`, `report` | `fn warm(&mut self) -> Result<(), Error>`, `fn report(&mut self)` |
+| `Model::forward` | `fn forward(&mut self, st: &mut State, ids: &[u32], keep: usize, logits: bool) -> Result<(), Error>` |
+| `Model::draft` | `fn draft(&mut self, st: &State, token: u32, ahead: usize) -> Result<u32, Error>` |
+| `Model::top` | `fn top(&self, m: usize, out: &mut [Cand]) -> f32` |
+| `Model::copy_recurrent`, `kept` | `fn copy_recurrent(&self, to: &Recurrent, from: &Recurrent)`, `fn kept(&self) -> Recurrent<'_>` |
+| `Model` fields | `pub file`, `hp` (`Hparams`, all fields `pub`), `ctx`, `chunk_rows`, `dev` (`cuda::Device`, `Copy`), `ker`, `images: Vec<Image>`, `image_pad: u32`, `slots` |
+| `model::State` | `fn new(md: &Model) -> Result<State, Error>` (Zig's `init`), `fn bytes(md: &Model) -> usize`, `pub ids: Vec<u32>`, `pub places: Vec<Pos>` (Zig's `where`), `pub cur: u32`, `recurrent`, `restore` |
+| `model` types | `Cand { id, logit }` (`Copy`), `Image { id, gh, gw, rows: Vec<f32>, used }`, `Fit { conversations, extra }` (`Default`: 1, 0), `Pos = [u32; 3]`, `Recurrent<'a>`, `is_image` |
+| `model` constants | `MAX_ROWS`, `MAX_CHUNK_ROWS`, `GDN_BLOCK`, `SLOTS` (6, copies of the recurrent state), `DEFAULT_CTX`, `WORKING_SET_SHARE` |
+| `model::Error` | `{:?}` gives Zig's error name, also for an error of `//gguf`, `//cuda`, `//kernels` or `//quants` |
+| `model::sample` | `Sampler { temperature, top_k, top_p, rng: Rng }`, `fn pick(&mut self, cands: &[Cand]) -> usize`, `Rng::new(seed: u64)` (Zig's `DefaultPrng.init`, the same numbers), `MAX_CANDS` |
+| `model::logits` | `fn logits(path: &str, ids_path: &str, rows: usize, drafts: bool) -> Result<(), Error>`: all of `moter logits` and `moter drafts` but the argument parsing |
+| `state::SLOTS` | 4, the length of `Cache::slots` (main.zig's `@typeInfo(..slots).array.len`) |
+| `state::Cache` | `fn new(md: &Model) -> Cache`, `pub interval`, `pub slots`, `fn warm(&mut self, md: &mut Model, count: usize) -> Result<(), Error>`, `fn acquire(&mut self, md: &mut Model, prompt: &[u32]) -> Result<&mut Slot, Error>` |
+| `state::Slot` | `pub st`, `row`, `came`, `made`, `used`; `fn prefill(&mut self, md: &mut Model, prompt: &[u32], interval: usize) -> Result<bool, Error>`, `fn next(&mut self, md: &mut Model, token: u32) -> Result<(), Error>` |
+| `vision::Tower` | `fn load(dev: Device, ker: &mut Kernels, path: &str, width: usize) -> Result<Tower, Error>`, `fn embed(&self, bytes: &[u8]) -> Result<Rows, Error>`: both always `NoVisionTower` |
+| `vision` types | `Rows { gh, gw, rows: Vec<f32> }`, `Error { NoVisionTower, OutOfMemory, GpuCommandFailed }` |
+
+**What differs from mote, and why.** Each file's head comment has the full list.
+
+- A launch's binding names its buffer (`Buf`, `Sc`, `Part`) and `run` looks it up: a `cuda::Buffer` owns its memory, so it can't be copied into every binding as mote's were.
+- `Model::load` refuses a card below compute capability 8 (`UnsupportedGpu`). mote's short-chunk `qgemm` has no CUDA source, and its chunk kernels need sm_80 anyway. So `qgemm`, the split-K GEMM and `attn_tile` (Metal's) are left out.
+- The pass that touched each weight page before the copy to the card is left out: `buffer_no_copy` reads every page.
+- The n-gram table is warmed by a detached thread through a mapping of its own (the same page cache): a detached thread can't borrow the model.
+- `parallelFor` is `std::thread::scope` over runs of rows, `min(cpus, 16)` threads, started per call (mote kept a pool waiting). Only forwards of more than 4 ids use threads.
+- An image token's rows go into the streams through a pinned row and device copies (see "Latent defects").
+- `Cache` takes the model as an argument where mote kept a pointer beside the server's. A mark owns its buffers.
+- `model::logits` prints all lines after the run is over, where mote printed each as it came. The format is mote's.
+- Rope's angles use Rattle's `cos`, `sin` and `powf`, which may differ from Zig's in the last bit.
+- Negative metadata where a count belongs is `BadMetadata`, where Zig's `@intCast` panicked.
+
+**Open questions about Rattle**, answered by the first build:
+
+| Question | Where |
+|---|---|
+| Can a child module (`program.rs`, `forward.rs`) use the crate root's private items and fields through `use crate::{..}`, as Rust allows? | `model/src/program.rs:8`, `forward.rs:6-8` |
+| Does struct update syntax (`..Mat::new(..)`, `..Lin::new()`) work, also with a non-`Copy` field (`Lin::pair: Option<Weight>`)? | `model/src/program.rs:364`, `:405` |
+| Is a slice's `rotate_right` there, and `Vec::sort_by` with a closure over `cmp` and `partial_cmp`? | `program.rs:171`, `lib.rs:842`, `lib.rs:1315`, `tests.rs:111` |
+| Does `std::thread::scope` with `move` closures over `chunks_mut` parts and shared `&[u8]`, `&[u64]` borrow-check in the dialect, and is `available_parallelism` there? | `model/src/forward.rs:43-60`, `:107-125` |
+| Does `let _ = std::thread::spawn(move || ..)` detach the thread (the guide: dropping a `JoinHandle` detaches it)? | `model/src/lib.rs:1136` |
+| Is `std::hint::black_box` there (core has `intrinsics::black_box`)? | `model/src/lib.rs:1027` |
+| Is `slice::from_raw_parts` past a slice's end, into the rest of the mapping's last page, accepted in an unproved build? Linux maps whole pages, so the bytes are there. | `model/src/lib.rs:816` |
+| Do f32 `cos`, `sin`, `powf`, `exp`, `ln`, `to_bits`, `from_bits`, `abs` and u64 `rotate_left`, `leading_zeros` have Rust's names? (`narrow.rt` has `cos`, `sin`, `powf`, `exp`, `ln`.) | `forward.rs:18`, `lib.rs:1076`, `sample.rs:36-60` |
+| Does a hand `impl std::fmt::Debug` with `write!` work, and does a nested pattern `Error::Kernels(kernels::Error::Cuda(e))` match? | `model/src/lib.rs:162` |
+| Does `[None, None, None, None]` build an array of `Option<Slot>`, which is not `Copy`? | `state/src/lib.rs:349` |
+| Does `Instant::elapsed().as_secs_f64()` exist? | `model/src/debug.rs:16` |
+| Does a generic `F: FnMut(&Line)` parameter, called with a closure that inserts into a `HashMap` it borrows, work? | `model/src/debug.rs:24`, `tests.rs:35` |
+| Do `&mut Box<Model>` and `&Box<Model>` coerce to `&mut Model` and `&Model` at a call? | `model/src/tests.rs`, `state/src/tests.rs` |
+| Are the spawned threads' 64 KiB stacks (the dialect's `Builder` minimum) and the 2 MiB foreign stack enough? The copy threads call no foreign code. | `forward.rs`, `model/BUILD.bazel` |
+
 ## Latent defects found in mote
 
 - With a GPU of compute capability below 8 (Turing), `matrix_units` is false, and mote's `model.zig` takes the
