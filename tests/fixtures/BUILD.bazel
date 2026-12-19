@@ -49,4 +49,6 @@ rattle_library(
     proved = False,
     root = ":oracle_texts_rs",
     srcs = [":oracle_texts_rs"],
+    # The generated source uses `Vec` and `vec!`, which come with std, not core.
+    deps = ["@rattle//library/std"],
 )
