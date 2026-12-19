@@ -5,10 +5,9 @@ MoteR is the Rattle port of mote. Its binary is `moter`. "mote" in this reposito
 > **Status (2026-12-19):** `bazel build //...` passes on the test box (x86-64 Linux, RTX PRO 6000 Blackwell, CUDA 13.2,
 > Rattle `3237c149`), and `moter` serves Qwen4-35B-A3B Q8_0 with and without MTP. Its replies at temperature 0 are
 > byte-identical to mote's (mote with the MTP qx fix), and so are the lines of `moter logits` and `moter drafts`.
-> See "Results on the test box" below for every test. Proofs are on for every library crate and the fixtures: `//cuda`
-> but for its module `unstated` (the launches of kernels with no stated footprint), which keeps the `moter` binary
-> and the harnesses of `model_test`, `state_test` and `agent_test` unproved. `TRUST.md` says what is proved, what is
-> an axiom and what is trusted. See "Proofs on the test box".
+> See "Results on the test box" below for every test. Every crate is proved, and the `moter` binary and every test harness
+> get verdicts: every kernel launch goes through a proved check of its footprint. `TRUST.md` says what is proved,
+> what is an axiom and what is trusted. See "Proofs on the test box".
 
 ## Goal
 
@@ -102,8 +101,8 @@ place that uses it:
 | `//tokenizer` | gguf | The Qwen4 BPE tokenizer and its Unicode classes. |
 | `//json` | std | Zig's std.json reader as mote used it (keys in document order, every number kept as its text), `validate`, Python's `json.dumps` (`py_dumps`, mote's `chat.pyDumps`), and `write_string` (mote's `http.jsonString`, which `//http`, `//server` and `//agent` take from here). |
 | `//chat` | tokenizer, json | The Qwen4 chat renderer and the reply parser. |
-| `//cuda` | std | The CUDA driver API and NVRTC through `dlopen` in `c/cuda.c`, each call an import with its contract in `src/c.rt`, behind the surface that `gpu.zig` gives. `cuda::Launch` and `cuda::Footprint` are here. `Commands::dispatch_within` launches a kernel with a footprint only if its buffers have the room (proved); `unstated.rs` (unproved) launches the others. |
-| `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes, and the kernels' footprints (`src/footprint.rs`). The package also holds mote's CUDA kernel sources (`:sources`). |
+| `//cuda` | std | The CUDA driver API and NVRTC through `dlopen` in `c/cuda.c`, each call an import with its contract in `src/c.rt`, behind the surface that `gpu.zig` gives. `cuda::Launch` and `cuda::Footprint` are here. `Commands::dispatch` launches a kernel only if it has a footprint and its buffers have the room (proved). |
+| `//kernels` | cuda, quants | Kernel sources read at run time, their macro specialisation, the pipeline cache, launch shapes, and every kernel's footprint, the producers' ranges among them (`src/footprint.rs`). The package also holds mote's CUDA kernel sources (`:sources`). |
 | `//model` | gguf, quants, cuda, kernels, sys | The Qwen4 trunk, the forward as data, the MTP head's drafts, CPU sampling, teacher forcing (`moter logits`, `moter drafts`). |
 | `//state` | model, cuda | Conversation slots, the prefix cache, the drafted decode. |
 | `//vision` | cuda, kernels | mote's `vision_none.zig`: no tower on Linux, so a request with an image is told so. |
@@ -111,7 +110,7 @@ place that uses it:
 | `//server` | http, chat, json, model, state, tokenizer, vision | The OpenAI-compatible endpoints. `Server` holds what no request changes; an `Engine` (model, cache, tower, request count) behind one `Mutex` is what one generation at a time changes. |
 | `//packs` | cuda, gguf, model, sys | The pack search and download. |
 | `//agent` | chat, json, model, server, sys | The terminal coding agent and its TUI. `const_eval = True` for its statics. |
-| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []`, `foreign_stack = 2 << 20` and `proved = False`. |
+| `//moter` | all of them | The `moter` binary: `rattle_binary` with `cc_deps = []`, `foreign_stack = 2 << 20`, and a verdict that takes the axioms of `sys` and `cuda`. |
 | `//tests/fixtures` | - | Test data, and the crates that genrules write from it. |
 
 ## Zig features with no Rattle equivalent
@@ -311,6 +310,18 @@ profiles), `proofs-main` (main `9ee36fb` unproved, the greedy reference).
 | `tests/api.sh` end to end | Exit 0: 46 of 46 of `api.py`, and the agent |
 | Greedy p01, p14, p21 (temperature 0, seed 1234, 1,024 tokens), MTP on and off | Byte-identical to main `9ee36fb` unproved: one sha256 per prompt over the 4 arms |
 
+Branch `proofs-binary` (from main `2d3784b`): every kernel's footprint, no unproved module, the binary proved
+(`proofs-gpu5`).
+
+| Step | Result |
+|---|---|
+| `bazel build //...` and every harness | Pass: `moter` and the harnesses of every test get verdicts (`moter`: 61 axioms, 15 of `sys`, 46 of `cuda`) |
+| Unit tests: quants, json, agent, tokenizer, chat, kernels | 19/19, 13/13, 6/6, 1/1, 6/6, 22/22 |
+| `moter selftest`, `//model:model_test`, `//state:state_test` | 0 failed; 1/1 (5 of 5 checks); 1/1 |
+| `tests/api.sh` end to end | Exit 0: `api.py` 46 of 46, and the agent |
+| Launches refused by a footprint, in all of the above | None |
+| Greedy p01, p14, p21, MTP on and off | Byte-identical to `2d3784b`: one sha256 per prompt over the 4 arms |
+
 ## Slices
 
 1. **Done:** the Bazel module, `//sys` (mapping), `//quants`, `//gguf`, `//tokenizer`, the fixture crates and their
@@ -328,10 +339,10 @@ profiles), `proofs-main` (main `9ee36fb` unproved, the greedy reference).
    agent as default, `models`, `dump`, `weights`, `logits`, `drafts`). mote's `tower` command runs the macOS vision
    tower, so the port has none. Next on a box: `bazel test //agent:agent_test`, the agent case of `tests/api.sh`,
    and a TUI session by hand (keys, paste, resize, Ctrl-C during a reply and at the prompt).
-7. **Proofs:** on for every library crate (`TRUST.md`). `//model`'s `sizes.rt` states what `qx` holds, so its old
-   sizing fails to prove, and five kernels have footprints. Left: footprints for the kernels that index only by
-   their macros and the control block (TRUST.md lists them), then a way to launch the ones whose indices the GPU
-   computes (the MoE and attention kernels) without `unstated`, which the binary's verdict needs.
+7. **Proofs, done:** every crate is proved and every program gets a verdict (`TRUST.md`). `//model`'s `sizes.rt`
+   states what `qx` holds, so its old sizing fails to prove; every kernel has a footprint, and three producers'
+   ranges are axioms. Left, if wanted: functional contracts, and a proof that `//model`'s other scratch sizes cover
+   their launches, as `qx`'s does.
 
 Slices 2 and 3 do not overlap and can run in parallel. Slice 4 needs 3. Slices 5 and 6 were written beside 4, against
 the API that the table below assumes, and build only once 4 has merged.
