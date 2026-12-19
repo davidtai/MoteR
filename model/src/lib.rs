@@ -809,12 +809,12 @@ pub struct Model {
     forwards: [usize; PROGRAMS],
 }
 
-/// Bytes [start, end) of `bytes`, where `end` may pass its length by less than a page: a mapping covers whole pages,
-/// and its last one reads as zeros past the file's end. mote's windows end on a page so; a copy of such a window
-/// reads that tail, as mote's did.
+/// Bytes [start, end) of `bytes` that `bytes` has: `end` may pass its length by less than a page, since a mapping
+/// covers whole pages and its last one reads as zeros past the file's end. mote's windows end on a page so; their
+/// copy on the card has that tail as zeros (`buffer_no_copy_padded`), as mote's copy of the page did.
 fn window_bytes(bytes: &[u8], start: usize, end: usize) -> &[u8] {
     assert!(start <= bytes.len() && end >= start && end <= (bytes.len() + PAGE - 1) / PAGE * PAGE);
-    unsafe { std::slice::from_raw_parts(bytes.as_ptr().add(start), end - start) }
+    &bytes[start..if end < bytes.len() { end } else { bytes.len() }]
 }
 
 /// Every shard a kernel reads from, copied to the card in windows. The n-gram table and the token embedding are read
@@ -854,7 +854,7 @@ fn wrap_shards(dev: Device, file: &gguf::File, hp: &Hparams) -> Result<Vec<Windo
                 }
                 i += 1;
             }
-            let buf = dev.buffer_no_copy(window_bytes(bytes, start, end))?;
+            let buf = dev.buffer_no_copy_padded(window_bytes(bytes, start, end), end - start)?;
             windows.push(Window { shard: shard as u32, start, end, buf });
         }
     }

@@ -297,12 +297,30 @@ impl Device {
     /// through pinned staging buffers, a chunk transferring while the next is copied in.
     pub fn buffer_no_copy(&self, bytes: &[u8]) -> Result<Buffer, Error> {
         let b = self.raw(bytes.len())?;
+        self.upload(&b, bytes)?;
+        Ok(b)
+    }
+
+    /// `buffer_no_copy` of `len` bytes, of which `bytes` are the first and zeros the rest: the tail of a mapping's
+    /// last page, which reads as zeros past the file's end.
+    pub fn buffer_no_copy_padded(&self, bytes: &[u8], len: usize) -> Result<Buffer, Error> {
+        assert!(bytes.len() <= len, "buffer_no_copy_padded: more bytes than the buffer holds");
+        let b = self.raw(len)?;
+        if len > bytes.len() {
+            // In order before the upload's copies, on the same stream.
+            check("memset", c::moter_cu_memset(&b.mem, 0, b.mem.len, self.stream.0))?;
+        }
+        self.upload(&b, bytes)?;
+        Ok(b)
+    }
+
+    fn upload(&self, b: &Buffer, bytes: &[u8]) -> Result<(), Error> {
         let mut what: c_int = 0;
         let r = c::moter_cu_upload(&b.mem, bytes, STAGE_CHUNK, self.stream.0, &mut what);
         if r != 0 {
             return Err(fail(if what == 0 { "stage" } else if what == 1 { "event" } else { "copy" }, r));
         }
-        Ok(b)
+        Ok(())
     }
 
     /// Bytes [off, off + len) of the host copy of `b` to the device, in order with the launches.

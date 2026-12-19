@@ -5,7 +5,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # that warms the n-gram table.
 rattle_library(
     name = "model",
-    proved = False,
     test_deps = ["//tokenizer"],
     deps = [
         "//cuda",
@@ -24,6 +23,8 @@ rattle_library(
 # Add --test_env=CUDA_PATH=... as for //kernels:kernels_test. The pack loads once, and every kernel compiles on the
 # first forward of its width (HOME is the test's own folder, so nothing is cached between runs): the one test gets an
 # hour. "local" runs it outside the sandbox, as //kernels:kernels_test does. Run it inside a GPU window of the box.
+# The harness gets no verdict, so it is unproved: it needs cuda's module `unstated`, which launches the kernels with
+# no stated footprint and which cuda's theorem leaves out (TRUST.md, "Not proved").
 rattle_test(
     name = "model_test",
     size = "enormous",

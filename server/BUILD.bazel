@@ -4,7 +4,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 # `moter <model> --no-agent` on a real pack (tests/api.sh).
 rattle_library(
     name = "server",
-    proved = False,
     deps = [
         "//chat",
         "//http",

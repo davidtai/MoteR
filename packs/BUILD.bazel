@@ -4,7 +4,7 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 # Qwen4-35B-A3B, found under the home directory or fetched into ~/.mote/models by curl.
 rattle_library(
     name = "packs",
-    proved = False,
+    const_eval = True,
     deps = [
         "//cuda",
         "//gguf",
