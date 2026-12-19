@@ -215,7 +215,7 @@ pub fn logits(path: &str, ids_path: &str, rows: usize, drafts: bool) {
             left
         };
         t0 = Instant::now();
-        if let Err(e) = md.forward(&mut st, &ids[at..at + n], 0, false) {
+        if let Err(e) = md.forward(&mut st, &ids[at..at + n], 0) {
             fail(e);
         }
         eprint!("forward {} rows: {} ms\n", n, json::fixed64(ms_since(t0), 1));

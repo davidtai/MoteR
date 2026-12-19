@@ -45,7 +45,7 @@ pub fn teacher_force<F: FnMut(&Line)>(md: &mut Model, ids: &[u32], rows: usize, 
             left
         };
         let t0 = Instant::now();
-        md.forward(&mut st, &ids[at..at + n], 0, false)?;
+        md.forward(&mut st, &ids[at..at + n], 0)?;
         eprintln!("forward {} rows: {} ms", n, json::fixed64(ms_since(t0), 1));
         if left <= printed {
             for m in 0..n {

@@ -117,8 +117,6 @@ pub(crate) enum When {
     Sparse,
     /// So, and over the whole blocks so far rather than `launch.groups[0]`.
     PerBlock,
-    /// A chunk's readout, only in a forward that asks for its logits.
-    Logits,
 }
 
 /// The grid axis that counts the forward's rows, `per` of them a block: fewer rows launch fewer blocks. `mul` grid
@@ -1049,25 +1047,10 @@ impl Model {
         b.prefix = String::new();
         if !which.is_chunk() {
             b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", true)?;
-        } else {
-            // A chunk's logits are its last row's, read out as a forward of one row. Its streams go where a block's
-            // output does: none is waiting there.
+        } else if hp.mtp {
+            // A chunk leaves no logits: its prompt's last token is a forward of its own (//state). The MTP head reads
+            // the chunk's streams, the last block's output added in where a block's output goes: none is waiting there.
             b.streams(true, None)?;
-            if !hp.mtp {
-                b.last().when = When::Logits;
-            }
-            let from = b.steps.len();
-            let ctl = b.ctl;
-            b.kernel("last_row", &[mac("XS", hp.hc * hp.dim)], [(hp.hc * hp.dim + 63) / 64, 1, 1], [64, 1, 1], &[sc(0, Sc::H), sc(1, Sc::Y), fx(2, ctl)])?;
-            b.m = 1;
-            b.h = Some(s(Sc::Y));
-            b.readout("output_hc_norm.weight", "output_hc_down.weight", "output_hc_up.weight", false)?;
-            for step in b.steps[from..].iter_mut() {
-                step.when = When::Logits;
-                step.rows = None;
-            }
-            b.m = which.rows(self.chunk_rows);
-            b.h = None;
         }
         if hp.mtp {
             b.ctl = Buf::HeadCtl;

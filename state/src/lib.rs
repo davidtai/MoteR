@@ -140,7 +140,7 @@ impl Slot {
                 end = stop;
             }
         }
-        md.forward(&mut self.st, &prompt[at..end], keep, end == prompt.len())?;
+        md.forward(&mut self.st, &prompt[at..end], keep)?;
         let md: &Model = md;
         if keep != 0 {
             mark(&mut self.marks, md, false, at + keep, &md.kept())?;
@@ -201,7 +201,7 @@ impl Slot {
                 ids[i] = md.draft(&self.st, ids[i - 1], i - 1)?;
             }
         }
-        md.forward(&mut self.st, &ids[..n], 0, true)?;
+        md.forward(&mut self.st, &ids[..n], 0)?;
         // The drafts stand once they come.
         let kept = self.st.ids.len() - (n - 1);
         self.st.ids.truncate(kept);

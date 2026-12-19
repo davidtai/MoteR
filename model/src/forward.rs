@@ -139,10 +139,10 @@ impl Model {
     }
 
     /// Runs `ids` (at most `chunk_rows`) through the trunk on top of `st`, appending them to it. Of up to `MAX_ROWS`
-    /// ids, row i's logits are then readable through `top`; of more, the last row's as row 0 if `logits`. A forward
+    /// ids, row i's logits are then readable through `top`; of more, none (a prompt's last token is a forward of its own). A forward
     /// of more can leave the recurrent state as it stood ahead of row `keep` in `kept()` (0: no): within a block of
     /// `GDN_BLOCK` rows, at the cost of a block more of the recurrence.
-    pub fn forward(&mut self, st: &mut State, ids: &[u32], keep: usize, logits: bool) -> Result<(), Error> {
+    pub fn forward(&mut self, st: &mut State, ids: &[u32], keep: usize) -> Result<(), Error> {
         let pos = st.ids.len();
         assert!(ids.len() >= 1 && ids.len() <= self.chunk_rows && keep < ids.len() && (keep == 0 || ids.len() > MAX_ROWS));
         if pos + ids.len() > self.ctx {
@@ -235,7 +235,7 @@ impl Model {
         if self.hp.mtp {
             self.publish_ctl(&self.head_ctl, ids.len() - first);
         }
-        self.run(which, st, pos, ids.len(), logits)?;
+        self.run(which, st, pos, ids.len())?;
         st.ids.extend_from_slice(ids);
         let states = which.states(self.slots);
         st.cur = ((if ids.len() < states { ids.len() } else { states }) - 1) as u32;
@@ -302,15 +302,14 @@ impl Model {
             }
         }
         self.publish_ctl(&self.head_ctl, 1);
-        self.run(if ahead == 0 { Program::Draft } else { Program::Chain }, st, at, 1, false)?;
+        self.run(if ahead == 0 { Program::Draft } else { Program::Chain }, st, at, 1)?;
         let mut best = [Cand { id: 0, logit: 0.0 }];
         self.top(0, &mut best);
         Ok(best[0].id)
     }
 
-    /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories, a chunk's readout
-    /// too if `logits`.
-    fn run(&mut self, which: Program, st: &State, pos: usize, n: usize, logits: bool) -> Result<(), Error> {
+    /// Runs program `which` over `n` rows on top of `st`, the first at place `pos` of the histories.
+    fn run(&mut self, which: Program, st: &State, pos: usize, n: usize) -> Result<(), Error> {
         self.build(which)?;
         let vocab = self.hp.vocab;
         let blocks = (pos + n) / self.hp.compress;
@@ -336,11 +335,7 @@ impl Model {
                 }
                 wait = wait || step.wait;
                 let mut groups = step.launch.groups;
-                if step.when == When::Logits {
-                    if !logits {
-                        continue;
-                    }
-                } else if step.when != When::Always && !sparse {
+                if step.when != When::Always && !sparse {
                     continue;
                 }
                 if step.when == When::PerBlock {
@@ -371,8 +366,8 @@ impl Model {
                     cmds = self.dev.concurrent();
                 }
             }
-            // The logits' rows, for `top`: a chunk's readout is one row, and none unless it was asked for.
-            let out_rows = if which.is_chunk() { if logits { 1 } else { 0 } } else { n };
+            // The logits' rows, for `top`: a chunk has none.
+            let out_rows = if which.is_chunk() { 0 } else { n };
             self.dev.fetch(&self.scratch.stats, 0, out_rows * 2 * ((vocab + CHUNK - 1) / CHUNK) * 4);
             self.dev.fetch(&self.scratch.logits, 0, out_rows * vocab * 4);
             cmds.commit();

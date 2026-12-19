@@ -165,15 +165,15 @@ fn long_prompt(md: &mut Model) -> Vec<u32> {
     let mut at = 0;
     while at < last {
         let n = if last - at < md.chunk_rows { last - at } else { md.chunk_rows };
-        md.forward(&mut st, &ids[at..at + n], 0, false).unwrap();
+        md.forward(&mut st, &ids[at..at + n], 0).unwrap();
         at += n;
     }
-    md.forward(&mut st, &ids[last..], 0, true).unwrap();
+    md.forward(&mut st, &ids[last..], 0).unwrap();
     for _ in 0..GEN {
         let mut best = [Cand { id: 0, logit: 0.0 }];
         md.top(0, &mut best);
         ids.push(best[0].id);
-        md.forward(&mut st, &[best[0].id], 0, true).unwrap();
+        md.forward(&mut st, &[best[0].id], 0).unwrap();
     }
     ids
 }

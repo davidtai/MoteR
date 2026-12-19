@@ -57,14 +57,14 @@ fn same(a: &[Cand; 5], b: &[Cand; 5]) -> bool {
 fn plain_reply(md: &mut Model, prompt: &[u32]) -> ([Cand; 5], Vec<u32>) {
     let mut st = State::new(md).unwrap();
     let last = prompt.len() - 1;
-    md.forward(&mut st, &prompt[..last], 0, false).unwrap();
-    md.forward(&mut st, &prompt[last..], 0, true).unwrap();
+    md.forward(&mut st, &prompt[..last], 0).unwrap();
+    md.forward(&mut st, &prompt[last..], 0).unwrap();
     let first = top5(md, 0);
     let mut reply = Vec::new();
     let mut token = first[0].id;
     for _ in 0..REPLY {
         reply.push(token);
-        md.forward(&mut st, &[token], 0, true).unwrap();
+        md.forward(&mut st, &[token], 0).unwrap();
         token = top5(md, 0)[0].id;
     }
     (first, reply)
