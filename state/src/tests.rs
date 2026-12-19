@@ -8,12 +8,17 @@
 //!   `wants_slices`), which mote's tests/model.py holds to 0.001.
 //! - A prompt the cache holds resumes from its mark a token before the end, also after another conversation ran in
 //!   another slot: the first token's top 5 and the reply are those of the first run.
+//! - So does a retry of a prompt whose first run was a chunk forward (tests/api.py's "a seed is reproducible"): the
+//!   prompt's last token is a forward of its own on both runs, so the first token's top 5 and the reply are the first
+//!   run's to the bit, and the plain forwards' (the prompt but its last token as a chunk, then that token).
 //!
-//! The prompt is a few tokens, so that every forward of both sides is of the row family, and the two sides run the
-//! same forwards up to the reply. It needs what //model:model_test needs (see state/BUILD.bazel).
+//! The first prompt is a few tokens, so that every forward of both sides is of the row family, and the two sides run
+//! the same forwards up to the reply. The retried one is longer than a forward of the row family takes, and shorter
+//! than `TAIL`, so that its first run has no tail mark: the case where mote ran its last token in the chunk. It needs
+//! what //model:model_test needs (see state/BUILD.bazel).
 
-use crate::{Cache, Slot};
-use model::{Cand, Fit, Model, State};
+use crate::{Cache, Slot, TAIL};
+use model::{Cand, Fit, Model, State, MAX_ROWS};
 
 /// Tokens of each reply.
 const REPLY: usize = 64;
@@ -21,12 +26,15 @@ const REPLY: usize = 64;
 /// A few tokens each, with no digits (the tokenizer splits numbers into single digits).
 const PROMPT: &[u8] = b"The capital of France is";
 const OTHER: &[u8] = b"Roses are red, violets are";
+/// Tens of tokens, with no digits: a chunk forward's worth, within `TAIL` of its end.
+const RETRIED: &[u8] = b"Write one sentence about the sea, the wind over the water and the gulls above the waves.";
 
-fn encode(md: &Model, text: &[u8]) -> Vec<u32> {
+/// The ids of `text`, which must make `least` to `most` tokens.
+fn encode(md: &Model, text: &[u8], least: usize, most: usize) -> Vec<u32> {
     let tok = tokenizer::Tokenizer::new(&md.file).unwrap();
     let mut ids = Vec::new();
     tok.encode(text, false, &mut ids).unwrap();
-    assert!(ids.len() >= 2 && ids.len() <= 9, "the prompt is {} tokens: the test needs 2 to 9", ids.len());
+    assert!(ids.len() >= least && ids.len() <= most, "the prompt is {} tokens: the test needs {} to {}", ids.len(), least, most);
     ids
 }
 
@@ -80,8 +88,9 @@ fn the_cache_resumes_and_drafted_replies_are_plain_replies() {
     let path = std::env::var("MOTE_TEST_GGUF").expect("MOTE_TEST_GGUF names the first shard of a Qwen4-35B-A3B pack");
     let mut md = Model::load(&path, Some(4096), true, None, Fit { conversations: crate::SLOTS, extra: 0 }).unwrap();
     assert!(md.hp.mtp, "the pack has no MTP head");
-    let prompt = encode(&md, PROMPT);
-    let other = encode(&md, OTHER);
+    let prompt = encode(&md, PROMPT, 2, MAX_ROWS + 1);
+    let other = encode(&md, OTHER, 2, MAX_ROWS + 1);
+    let retried = encode(&md, RETRIED, MAX_ROWS + 2, TAIL);
     let (plain_first, plain) = plain_reply(&mut md, &prompt);
 
     let mut cache = Cache::new(&md);
@@ -112,4 +121,21 @@ fn the_cache_resumes_and_drafted_replies_are_plain_replies() {
     let (again_first, again) = slot_reply(&mut md, slot);
     assert!(same(&again_first, &first), "the resumed prompt's first token's top 5 differ from the first run's");
     assert!(again == reply, "the resumed reply differs:\n  again {:?}\n  first {:?}", again, reply);
+
+    // A prompt of a chunk forward, in a slot of its own, then again: a retry.
+    let (plain_first, plain) = plain_reply(&mut md, &retried);
+    let (first, reply) = {
+        let slot = cache.acquire(&mut md, &retried).unwrap();
+        assert!(slot.st.ids.len() == 0, "the retried prompt shares {} tokens with another", slot.st.ids.len());
+        while slot.prefill(&mut md, &retried, interval).unwrap() {}
+        slot_reply(&mut md, slot)
+    };
+    assert!(same(&first, &plain_first), "the chunked prompt's first token's top 5 differ from the plain forwards'");
+    assert!(reply == plain, "the chunked prompt's reply differs from the plain one:\n  slot  {:?}\n  plain {:?}", reply, plain);
+    let slot = cache.acquire(&mut md, &retried).unwrap();
+    assert!(slot.st.ids.len() == retried.len() - 1, "the retry resumed at {} tokens, not {}", slot.st.ids.len(), retried.len() - 1);
+    while slot.prefill(&mut md, &retried, interval).unwrap() {}
+    let (again_first, again) = slot_reply(&mut md, slot);
+    assert!(same(&again_first, &first), "the retry's first token's top 5 differ from the first run's");
+    assert!(again == reply, "the retry's reply differs:\n  again {:?}\n  first {:?}", again, reply);
 }

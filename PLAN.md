@@ -217,7 +217,9 @@ Tests run the real code on real data. No test checks source text, and no test fa
      This one runs `Cache::acquire`, `Slot::prefill` and `Slot::next` on a prompt of a few tokens: the drafted
      reply (MTP drafts and copied drafts, checked by forwards of several rows) equals the greedy reply of plain
      one-token forwards, token for token, and a prompt the cache holds resumes from its mark, after another
-     conversation in another slot, with the first token's top 5 the same to the bit and the same reply.
+     conversation in another slot, with the first token's top 5 the same to the bit and the same reply. Then a
+     retry of a prompt of a chunk forward (10 to 257 tokens, no tail mark): its first run equals the plain forwards
+     and its retry equals its first run, to the bit (tests/api.py's "a seed is reproducible", below).
    - **The oracle half.** `tests/model.py` and `tests/model.sh` against mlx-serve, as in mote, once `//moter` has
      `logits` and `drafts`: each calls `model::logits(path, ids_path, rows, drafts)`, which prints mote's lines.
      mlx-serve runs on a Mac, so the oracle's side of the run needs one on the network or its outputs saved.
@@ -247,12 +249,32 @@ an exclusive GPU lock. The reference is mote-fix: mote `e1a6e36` with the MTP `q
 | `//tokenizer:tokenizer_test` | 1 of 1 (23 texts, both ways) |
 | `//chat:chat_test` | 6 of 6 |
 | `moter selftest <pack> tests/fixtures/oracle.json` | 23 texts, 31 chat cases, 0 failed |
-| `//state:state_test` | 1 of 1 |
-| `//model:model_test` | 4 of 5 checks. The MTP head, 1 against 4096 rows a forward: median 0.0603, bar 0.05. mote-fix gives 0.0603 on the same 2,405 ids, from lines byte-identical to `moter`'s. The bar is model.py's, set on Metal, where a chunk multiplies halfs; on CUDA a chunk's integer GEMM quantizes its inputs to 8 bits (`qx`), which rounds more. The trunk's own chunk check (8 against 4096 rows, mean 0.0908, bar 0.1) passes. The bar is left as it is. |
+| `//state:state_test` | 1 of 1 (first run: the retry case of fix/checks failed, as it must) |
+| `//model:model_test` | 5 of 5 checks on fix/checks (first run: 4 of 5). The MTP head, 1 against 4096 rows a forward: median 0.0603, from lines byte-identical to mote-fix's. model.py's bar of 0.05 is Metal's; CUDA's is 0.08, set from measurements (see "Fixes after the first run"). |
 | `moter logits` and `moter drafts`, 1, 8 and 4096 rows, on the test's ids | Byte-identical to mote-fix's, all six |
-| `tests/api.sh`: `tests/api.py` against `moter --no-agent` and `--no-mtp` | 45 of 46. FAIL "a seed is reproducible": at seed 7 and temperature 1.5 the first request (a fresh prefill) and the second (resumed from the prefix cache) differ. mote-fix fails the same way, with the same four replies to the bit (MTP on and off), so this is mote's behaviour on CUDA: the chunked prefill and the resumed one round differently, and temperature 1.5 turns that into another token. |
-| `tests/api.sh`: the agent with piped stdin | Pass (write, bash, edit and read; `1 8 27 64 125`). `api.sh` stops at `api.py`'s failure (`set -e`), so this case ran on its own, with the same command. |
-| Greedy equivalence: p01, p14, p21 (about 17,700 prompt tokens), temperature 0, seed 1234, 1,024 tokens, `/v1/chat/completions` | Byte-identical replies from mote-fix and `moter`, MTP on and off: one sha256 per prompt over the 4 arms |
+| `tests/api.sh`: `tests/api.py` against `moter --no-agent` and `--no-mtp` | 46 of 46 on fix/checks (first run: 45 of 46, "a seed is reproducible" failed; see "Fixes after the first run"). |
+| `tests/api.sh`: the agent with piped stdin | Pass (write, bash, edit and read; `1 8 27 64 125`). It runs on its own, with the same command: `api.sh` starts it while both test servers still run, and a third engine does not fit the card (`OutOfMemory`). |
+| Greedy equivalence: p01, p14, p21 (about 17,700 prompt tokens), temperature 0, seed 1234, 1,024 tokens, `/v1/chat/completions` | Byte-identical replies from mote-fix and `moter`, MTP on and off: one sha256 per prompt over the 4 arms. On fix/checks, against mote with the same fixes: the same, and the same sha256s as the first run (these prompts never ran their last token in a chunk). |
+
+Fixes after the first run (branch fix/checks; both failures were mote's, and mote fails them the same way):
+
+- **"a seed is reproducible".** mote's `Slot.prefill` (src/state.zig, since mote's 98ff783) ran a prompt's last
+  token in its last chunk forward when that forward reached the end with no tail mark (10 to 257 new tokens), and
+  kept the state a token before the end for the mark. A retry resumes from that mark and runs the last token as a
+  forward of one row. A chunk's row and a row of one round differently, so the two runs' first logits differ: on the
+  api.py prompt (30 tokens), top-5 log-probabilities up to 1.07 apart at the first position, greedy replies of 28
+  and 22 tokens. The mark is exact: without the fold, the first run and the retry are equal to the bit, and the
+  first run's first logits equal those of a retry before the fix. The fix runs the last token as its own forward
+  again (`state/src/lib.rs`), at the cost of one forward of one row on a short prompt (4.7 ms on the test box).
+- **The MTP head, 1 against 4096 rows.** Not a defect of the head. The head's own 8-bit input does not move the
+  median: with every gemm of the head in a chunk on halfs it is 0.0606 (nextn.eh_proj alone 0.0616; on p21's last
+  positions 0.151 against 0.134). The gap is the trunk's chunk rows, which the head reads. With no 8-bit rows
+  anywhere (`MOTE_NO_DP4A=1`) the test's median is 0.0415, but its mean rises from 0.091 to 0.107. Over the last
+  16 positions of p01, p14 and p21 the median is 0.079, 0.065, 0.134 with 8-bit rows and 0.073, 0.083, 0.026
+  without. Greedy p01 p14 p21 are the same text with the head on halfs, and the drafts that come move from 76.0%
+  to 76.6%. So the bar for CUDA is 0.08 (`HEAD_CHUNK_BAR`, with the reason beside it). One thing to watch: on p21
+  the trunk's 8-bit chunk rows differ from a row's twice as much as halfs do (mean 0.160 against 0.077 over 17
+  positions, one position 1.72).
 
 What the first build changed:
 

@@ -4,9 +4,13 @@
 //! the GPU makes: tens of megabytes each): one every `interval` tokens, and two near the end of its last prompt. One
 //! sits a token before the end, where the next turn of the same conversation (or a retry) picks up: the rendered
 //! history of a turn never matches the tokens it was generated as. The other sits `TAIL` tokens earlier, for the same
-//! context under another question. A forward ends where a mark goes, but for one a chunk forward keeps a copy of as
-//! it passes: the tail's (up to a block of tokens earlier, and not within its first block), or else the one a token
-//! before the end, the chunk then taking the last token too. Ported from mote's src/state.zig.
+//! context under another question. A forward ends where a mark goes, but for the tail's under a chunk forward, which
+//! keeps a copy as it passes (up to a block of tokens earlier, and not within its first block). The prompt's last
+//! token is always a forward of its own, on the state of the mark a token before the end: a retry resumes from that
+//! mark and runs that same forward, so its reply is the first run's to the bit. (mote folded the last token into a
+//! chunk forward that ran to the end, so a fresh prompt's first logits came from a chunk's row and a retry's from a
+//! forward of one row, which round differently: tests/api.py's "a seed is reproducible".) Ported from mote's
+//! src/state.zig.
 //!
 //! What differs from mote:
 //! - mote's `Cache` held a pointer to the model, beside the server's own. Here the model is an argument of each
@@ -111,7 +115,7 @@ impl Slot {
     }
 
     /// Runs the next tokens of `prompt` the slot does not hold yet, one forward's worth: false once it holds them all,
-    /// the last forward's logits (its last row's) the first new token's.
+    /// the last of them a forward of its own, its logits the first new token's.
     pub fn prefill(&mut self, md: &mut Model, prompt: &[u32], interval: usize) -> Result<bool, Error> {
         let at = self.st.ids.len();
         if at == prompt.len() {
@@ -121,16 +125,14 @@ impl Slot {
         self.row = 0;
         // A forward ends where a mark goes: the next multiple of `interval`, a token before the end, and `TAIL` before
         // that unless it is a chunk forward, which keeps the state at its last block boundary up to there (none: no
-        // mark, the forward's start being that close). A chunk forward to the end with no tail's mark in it keeps the
-        // state a token before the end, and takes the last token too.
+        // mark, the forward's start being that close).
         let mut end = min(min(at + md.chunk_rows, (at / interval + 1) * interval), prompt.len());
         let last = prompt.len() - 1;
-        let stop = last.saturating_sub(TAIL);
-        let fold = end == prompt.len() && last - at > MAX_ROWS && stop <= at;
-        if at < last && !fold {
+        if at < last {
             end = min(end, last);
         }
-        let mut keep: usize = if fold { last - at } else { 0 };
+        let stop = last.saturating_sub(TAIL);
+        let mut keep: usize = 0;
         if at < stop && stop < end {
             if end - at > MAX_ROWS {
                 keep = (stop - at) / GDN_BLOCK * GDN_BLOCK;
