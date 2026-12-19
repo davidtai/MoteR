@@ -5,9 +5,10 @@ MoteR is the Rattle port of mote. Its binary is `moter`. "mote" in this reposito
 > **Status (2026-12-19):** `bazel build //...` passes on the test box (x86-64 Linux, RTX PRO 6000 Blackwell, CUDA 13.2,
 > Rattle `3237c149`), and `moter` serves Qwen4-35B-A3B Q8_0 with and without MTP. Its replies at temperature 0 are
 > byte-identical to mote's (mote with the MTP qx fix), and so are the lines of `moter logits` and `moter drafts`.
-> See "Results on the test box" below for every test. Proofs are on for `//quants`, `//json`, `//sys`, `//gguf`,
-> `//tokenizer`, `//chat`, `//http`, `//cuda` (but its module `unstated`), `//kernels`, `//vision` and the fixtures;
-> `TRUST.md` says what is proved, what is an axiom and what is trusted. See "Proofs on the test box".
+> See "Results on the test box" below for every test. Proofs are on for every library crate and the fixtures: `//cuda`
+> but for its module `unstated` (the launches of kernels with no stated footprint), which keeps the `moter` binary
+> and the harnesses of `model_test`, `state_test` and `agent_test` unproved. `TRUST.md` says what is proved, what is
+> an axiom and what is trusted. See "Proofs on the test box".
 
 ## Goal
 
@@ -290,25 +291,25 @@ No Rattle compiler bug came up.
 
 ## Proofs on the test box
 
-2026-12-19, branch `proofs` (from `754dabb`), on the test box as above. Every GPU step held an exclusive GPU lock;
-nvidia-smi showed no other compute process before each. Logs: `logs/proofs-1` (builds, CPU tests),
-`proofs-gpu1` and `proofs-gpu2` (GPU tests), `proofs-qx` (the `qx` demonstration), `proofs-dev` (proof iteration
-and the timing profile).
+2026-12-19, branch `proofs` (main `9ee36fb` merged in), on the test box as above. Every GPU step held
+an exclusive GPU lock; nvidia-smi showed no other compute process before each. Logs in `logs`:
+`proofs-1` (first builds), `proofs-gpu3` (every test and greedy identity on the final build), `proofs-gpu4`
+(`tests/api.sh` end to end), `proofs-qx` (the `qx` sizing, three ways), `proofs-dev` (proof iteration, timing
+profiles), `proofs-main` (main `9ee36fb` unproved, the greedy reference).
 
 | Step | Result |
 |---|---|
-| `bazel build //...` with proofs on for the eleven crates and the fixtures | Pass. Each crate's theorem checks in 0.9 to 2.5 s |
-| A broken `poll` count (`sys`) and a broken `fits` check (`cuda`) | Refused by the build, as they should be |
+| `bazel build //...`, proofs on for the 15 library crates and the fixtures | Pass. Each crate's theorem checks in 0.9 to 4.8 s (`//model` the longest); a clean build with Rattle's library takes about 2 minutes |
+| A broken `poll` count (`sys`), a broken `fits` check (`cuda`), mote 9958d8b's `qx` sizing (`model`) | Each refused by the build (`sizes-qx_row` goal `returns-clause-head` for `qx`) |
+| The same `qx` sizing in an unproved build, MTP on | Refused at load: `blk.40.: 4 rows of 4096 values a token, past qx's 8192` (`Builder::quantize`), before any launch |
 | `//quants:quants_test`, `//json:json_test`, `//agent:agent_test` | 19 of 19, 13 of 13, 6 of 6 |
 | `//tokenizer:tokenizer_test`, `//chat:chat_test` (verdicts, axioms of `sys`) | 1 of 1, 6 of 6 |
-| `//kernels:kernels_test` (verdict, axioms of `cuda`; the dequant launches go through `dispatch_within`) | 22 of 22 |
+| `//kernels:kernels_test` (verdict, axioms of `cuda`) | 22 of 22 |
 | `moter selftest` | 23 texts, 31 chat cases, 0 failed |
-| `//model:model_test` | 4 of 5, the same check as before fails with the same value (MTP head 1 vs 4096 rows: median 0.0603) |
+| `//model:model_test` | 1 of 1 (5 of 5 checks) |
 | `//state:state_test` | 1 of 1 |
-| `tests/api.sh` (`api.py`) | 45 of 46, the same failure as before ("a seed is reproducible") |
-| The agent with piped stdin | Pass (`proofs-gpu2`; in `proofs-gpu1` it started before api.sh's servers had freed the card: OutOfMemory) |
-| Greedy p01, p14, p21 (temperature 0, seed 1234, 1,024 tokens), MTP on and off | Byte-identical to the unproved `moter`'s (`logs/build-greedy`): one sha256 per prompt over the 4 arms |
-| mote 9958d8b's `qx` sizing, MTP on | The footprint check refuses the head's `quant_x` launch (needs 201,326,592 bytes of `qx`, has 100,663,296). The boot then ends in CUDA 700 from `gemm_mma`, which has no footprint (`TRUST.md`) |
+| `tests/api.sh` end to end | Exit 0: 46 of 46 of `api.py`, and the agent |
+| Greedy p01, p14, p21 (temperature 0, seed 1234, 1,024 tokens), MTP on and off | Byte-identical to main `9ee36fb` unproved: one sha256 per prompt over the 4 arms |
 
 ## Slices
 
@@ -327,11 +328,10 @@ and the timing profile).
    agent as default, `models`, `dump`, `weights`, `logits`, `drafts`). mote's `tower` command runs the macOS vision
    tower, so the port has none. Next on a box: `bazel test //agent:agent_test`, the agent case of `tests/api.sh`,
    and a TUI session by hand (keys, paste, resize, Ctrl-C during a reply and at the prompt).
-7. **Proofs, in progress:** on for every crate but `//model`, `//state`, `//server`, `//packs`, `//agent` and
-   `//moter` (`TRUST.md`). Next, once `fix/checks` has merged: proofs on for `//model`, `//state` and `//server`,
-   then the crates above them; footprints for the kernels that `//model` builds, with the bounds on the control
-   block that they need; and a contract in `//model` that its scratch sizes cover each launch's footprint, so that
-   the `qx` sizing would fail to prove.
+7. **Proofs:** on for every library crate (`TRUST.md`). `//model`'s `sizes.rt` states what `qx` holds, so its old
+   sizing fails to prove, and five kernels have footprints. Left: footprints for the kernels that index only by
+   their macros and the control block (TRUST.md lists them), then a way to launch the ones whose indices the GPU
+   computes (the MoE and attention kernels) without `unstated`, which the binary's verdict needs.
 
 Slices 2 and 3 do not overlap and can run in parallel. Slice 4 needs 3. Slices 5 and 6 were written beside 4, against
 the API that the table below assumes, and build only once 4 has merged.
@@ -424,7 +424,7 @@ Slices 5 and 6 were written before slice 4, against mote's API in Rust naming. S
 |---|---|
 | `model::Model::load` | `fn load(path: &str, ctx: Option<usize>, mtp: bool, ple: Option<&str>, fit: Fit) -> Result<Box<Model>, Error>` |
 | `Model::warm`, `report` | `fn warm(&mut self) -> Result<(), Error>`, `fn report(&mut self)` |
-| `Model::forward` | `fn forward(&mut self, st: &mut State, ids: &[u32], keep: usize, logits: bool) -> Result<(), Error>` |
+| `Model::forward` | `fn forward(&mut self, st: &mut State, ids: &[u32], keep: usize) -> Result<(), Error>` (a chunk forward leaves no logits: a prompt's last token is a forward of its own) |
 | `Model::draft` | `fn draft(&mut self, st: &State, token: u32, ahead: usize) -> Result<u32, Error>` |
 | `Model::top` | `fn top(&self, m: usize, out: &mut [Cand]) -> f32` |
 | `Model::copy_recurrent`, `kept` | `fn copy_recurrent(&self, to: &Recurrent, from: &Recurrent)`, `fn kept(&self) -> Recurrent<'_>` |

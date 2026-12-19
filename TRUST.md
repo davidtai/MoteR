@@ -31,15 +31,20 @@ false axiom voids every guarantee, memory safety included (`THREAT_MODEL.md`, "W
 | `//cuda` | Yes, but for one module | `launch::fits` (each need is at most its room); every launch through `Commands::dispatch_within` meets the launch axiom's `requires` | The imports of `cuda/src/c.rt`; the footprints of `kernels/src/footprint.rs` | Module `unstated` (see below) |
 | `//kernels` | Yes | None | Through `//cuda`; it states the footprints | - |
 | `//vision` | Yes | None | Through `//cuda` | - |
-| `//model`, `//state`, `//server`, `//packs`, `//agent`, `//moter` | No (`proved = False`) | - | - | All (see below) |
+| `//model` | Yes | `sizes::head_row`, `sizes::qx_row` (what `qx` holds a token, below) | Through `//cuda`, `//sys` | - |
+| `//state`, `//server`, `//packs`, `//agent` | Yes | None | Through `//cuda`, `//sys` | - |
+| `//moter` (the binary's own crate) | No (`proved = False`) | - | - | All of its code, and the binary has no verdict (see below) |
 
 The test harnesses that get a verdict (a theorem about the whole test program, conditional on the axioms that it
 prints): `quants_test`, `json_test`, `tokenizer_test`, `chat_test` (axioms: `sys`), `kernels_test` (axioms:
-`cuda`). `agent_test`, `model_test` and `state_test` are unproved, since their crates are.
+`cuda`). `model_test`, `state_test` and `agent_test` are unproved, and so is the `moter` binary: each needs cuda's
+module `unstated` at run time, and a verdict refuses a program that needs a module that its crate's theorem leaves
+out ("the program needs `cuda::unstated::impl-Commands::dispatch`, which is foreign or which its crate's theorem
+leaves out"). The crates below them are proved.
 
 Proof-check times on the test box (64 cores), after Rattle's library is checked once (core 52 s, std 50 s): each MoteR
-crate's theorem takes 0.9 to 2.5 s, and its contracts and typing about 1.5 s more. A clean build of the eleven
-proved crates and the fixtures, the library included, takes about 90 s.
+crate's theorem takes 0.9 to 4.8 s (`//model` the longest), and its contracts and typing about 2 s more. A clean
+build of the 15 proved crates and the fixtures, the library included, takes about 2 minutes.
 
 ## Axioms
 
@@ -85,32 +90,58 @@ Each import is a function of `cuda/c/cuda.c`, which calls the driver API or NVRT
 
 ### The kernels' footprints (`kernels/src/footprint.rs`)
 
-A footprint is a kernel's contract: the buffer indices that it takes and the bytes that it may read or write from
-the start of each, as a function of the macros that it is compiled with. `Kernels::get` attaches it to the pipeline.
-It is stated only for a kernel whose every access is guarded by its macros, so that it holds at any grid.
+A footprint is a kernel's contract: the buffer indices that it takes, the bytes that it may read or write from the
+start of each, and the largest grid that those hold for, as a function of the macros that it is compiled with.
+`Kernels::get` attaches it to the pipeline. At a launch whose control block's row count (`ctl->n`) is at most `rows`,
+the kernel touches at most `base[i] + per_row[i] * rows` bytes at index `i`.
 
-| Kernel | Buffers | Footprint |
-|---|---|---|
-| `kernels/cuda/quant_x.cu` | 0 the values, 1 the records | 0: `((XR - 1) * XS + 32 * (K / 32))` values of 2 bytes (`XH`) or 4; 1: `XR * (K / 32) * 48` bytes |
-| `kernels/cuda/dequant.cu` | 0 the blocks, 1 out | 0: `K / block_elems(TY) * block_bytes(TY)` bytes; 1: `K` values of 2 bytes (`HALF`) or 4 |
+| Kernel | Buffers | Bytes | Grid |
+|---|---|---|---|
+| `quant_x.cu` | 0 values, 1 records | 0: `((XR - 1) * XS + 32 * (K / 32))` values of 2 bytes (`XH`) or 4; 1: `quant_x_bytes(XR, K)` = `XR * (K / 32) * 48` | any |
+| `dequant.cu` | 0 blocks, 1 out | 0: `K / block_elems(TY) * block_bytes(TY)`; 1: `K` values of 2 bytes (`HALF`) or 4 | any |
+| `to_half.cu` | 0 x, 1 out, 2 control block | 0: `max(XS, K rounded up to 4) * 4` a row; 1: `(K rounded up to 4) * 2` a row; 2: 8 | any |
+| `gemm.cu` | 0 a, 1 b, 2 out, 3 gate rows (ACT 2), 4 control block | 0: `PER * K * 2` a row; 1: `N * K * 2`; 2: `PER * N * size` a row, plus one value if `N` is odd; 3: the same in floats; 4: 8 | x at most `N / TN` rounded up |
+| `gemm_mma.cu` | 0 records, 1 weight, 2 out, 3 gate rows (ACT 2), 4 control block | 0: `quant_x_bytes(PER, K)` a row; 1: `N * K / block_elems(TY) * block_bytes(TY)`; 2: `PER * N * size` a row; 3: `PER * N * 4` a row; 4: 8 | any |
 
-`Commands::dispatch_within` launches only if the buffers set are the kernel's (`set == uses`) and
-`fits(need, room)` returns true. The proof of `fits` is a loop invariant (`cuda/proofs/Invariants.antt`) and one
-lemma (`cuda/proofs/Lib.antt`). A launch that fails the check prints the need and the room and launches nothing, and
-the next `wait` returns `GpuCommandFailed`.
+Each entry names the source lines it rests on (each access is guarded by the macros or by `ctl->n`, or clamped to
+the last row). `Commands::dispatch_within` launches only if the buffers set are the kernel's (`set == uses`), the
+grid fits the footprint's, and the need fits each buffer's room; the proof of `fits` is a loop invariant
+(`cuda/proofs/Invariants.antt`) and one lemma (`cuda/proofs/Lib.antt`). A launch that fails a check prints why and
+launches nothing, and the next `wait` returns `GpuCommandFailed`.
+
+`//model`'s `run` passes its row count `n` as `rows`: it writes `n` into the trunk's control block and at most `n`
+into the head's (`forward`, `draft`). That the control block holds what the host wrote is trusted (below).
 
 ## The MTP `qx` defect class
 
-mote's `qx` scratch held `hc * dim` values a token, and the MTP head's `eh_proj` quantized `hc * 2 * dim` into it.
-`quant_x` has a footprint, so the check finds that write. With mote 9958d8b's sizing put back in `//model`
-(`logs/proofs-qx`, MTP on), the boot prints
+mote's `qx` scratch held `hc * dim` values a token, and the MTP head's `eh_proj` quantized `hc * 2 * dim` into it,
+then read them back. Three things now rule that out, the first when the crate is built:
 
-    cuda launch: a buffer is smaller than the kernel's footprint (needs [268435456, 201326592, 0, ..], has [268435456, 100663296, 0, ..])
+1. **At build time.** `model/src/sizes.rt` states what `qx` holds a token: `qx_row(hp)` ensures `hc * dim ≤ result`
+   and, with the MTP head, `hc * 2 * dim ≤ result` (`head_row`, the head's input row, which `Eh` holds and
+   `eh_proj` quantizes). `alloc_scratch` sizes `qx` as `quant_x_bytes(chunk rows, qx_row(hp))`. With mote
+   9958d8b's sizing put back (the streams only), `bazel build //model` fails:
 
-at that launch. The proof is of the check, not of the sizes: no proof relates `//model`'s buffer sizes to its
-launches, so the old sizing builds and fails at run time. The boot still ends in CUDA error 700, from a later
-kernel that has no footprint (`gemm_mma`, which reads `qx` for `ctl->n` rows, a count in device memory). A static
-proof that the sizes cover every launch needs contracts in `//model` (see "Not proved").
+       error: `sizes-qx_row` has goals that its tactic doesn't prove
+           goal returns-clause-head, line 31 : ⟦hp.now.mtp ≡ true → hp.now.hc * 2 * hp.now.dim ≤ result⟧
+
+   (`logs/proofs-qx/static-old-sizing.log` on the test box.)
+2. **When a program is built.** `Builder::quantize` refuses rows wider than `qx_row` a token into `qx`
+   (`UnsupportedModel`), so a gemm that `sizes.rt` doesn't list is an error at load, not a write past `qx`.
+3. **At each launch.** `quant_x` (which writes `qx`) and `gemm_mma` (which reads it) have footprints, so
+   `dispatch_within` refuses either launch if `qx` is smaller than it needs.
+
+With mote 9958d8b's sizing in an unproved build (`proved = False` skips the proofs), layer 2 refuses at load:
+`blk.40.: 4 rows of 4096 values a token, past qx's 8192` (`logs/proofs-qx/boot2.log`): the head
+quantizes `hc` = 4 rows of `2 * dim` = 4096 a token.
+
+What the proof does not connect: the widths that `sizes.rt` lists are a statement about the model's design, and
+layer 2 checks the program against them at load. No proof follows each gemm's `K` from the GGUF file to the
+contract: `K` is the file's tensor shape, known only at run time.
+
+The first run of the old sizing, before `gemm_mma` had a footprint, refused the head's `quant_x` (needs
+201,326,592 bytes, has 100,663,296) and then ended in CUDA error 700 from `gemm_mma`
+(`logs/proofs-qx/boot.log`).
 
 ## Trusted, not proved
 
@@ -127,23 +158,33 @@ proof that the sizes cover every launch needs contracts in `//model` (see "Not p
   this, and the views' axiom is false if it is broken.
 - **The files.** A GGUF file is not written while it is mapped (`moter_view` says that the bytes do not change). A
   cached cubin in `~/.cache/moter` is whole (it is renamed into place only once written whole).
-- **The kernels with no stated footprint**, which are all but `quant_x` and `dequant`: they launch through
-  `cuda::unstated`, as mote launched them.
+- **The control block.** A kernel that reads `ctl->n` reads what the host wrote there before the launch (`//model`'s
+  `forward` and `draft` write the row count, then `publish` it), so `rows` bounds it. Nothing proves the device
+  copy's contents.
+- **The kernels with no stated footprint**, all but the five above: they launch through `cuda::unstated`, as mote
+  launched them.
 
 ## Not proved, and why
 
 - **`//cuda`'s module `unstated`** (`Commands::dispatch`, `Commands::launch`). Its import `unstated_launch` has no
   condition that a proof could meet without the kernel's footprint, so the module is listed in `unproved`
-  (`cuda/BUILD.bazel`). Only `//model`, which is unproved, calls it. A pipeline with a footprint goes from
-  `dispatch` to `dispatch_within`, which is proved. A crate's theorem leaves out such a module, and a program that
-  needs it at run time gets no verdict (`rattle/rattle/bazel/proofs.bzl:302`, `unproved`).
-- **`//model`, `//state`, `//server`**: on hold until the branch `fix/checks` merges into MoteR main, by the plan.
-  `//packs`, `//agent` and `//moter` depend on `//model`, and a proved crate can't depend on an unproved one
-  (`rattle/rattle/docs/GUIDE.md:33`). The binary also needs every crate below it proved to get a verdict.
-- **The other kernels' footprints.** Most of them read a count from the control block in device memory (`ctl->n`,
-  `ctl->pos`), so a footprint as a function of the macros alone is not true of them. Stating one needs a bound on
-  the control block's values that `//model` proves where it writes them.
-- **Functional contracts of the pure crates.** None is stated yet: these crates are proved safe only. `decode(encode(x))
+  (`cuda/BUILD.bazel`). `//model`'s run calls it for every launch; a pipeline with a footprint goes from there to
+  `dispatch_within`, which is proved. A crate's theorem leaves out such a module, and a program that needs it at
+  run time gets no verdict (`rattle/rattle/bazel/proofs.bzl:302`, `unproved`). So the `moter` binary and the
+  harnesses of `model_test`, `state_test` and `agent_test` stay `proved = False`, and the binary's own crate with
+  them.
+- **The other kernels' footprints**, 30 or so. They can't be stated from what the host owns:
+  - `moe_gather.cu`, `moe_mma.cu` (which also reads `qx`), `moe_rows.cu`, `moe_sum.cu` index rows by `order` and
+    `runs`, which `moe_route.cu` and `moe_sort.cu` compute on the GPU from the router's scores.
+  - `attn_decode.cu`, `attn_mma.cu`, `attn_walk.cu` and `qsa_*.cu` read the key and value cache at positions from
+    `sel`, which `qsa_select.cu` computes on the GPU, and up to `ctl->pos`.
+  - `matvec.cu` in its MoE mode (`PICKS`) reads the experts that `pick` names, which `moe_route.cu` computes on
+    the GPU.
+  - The rest (`matvec.cu`'s other modes, `hc*.cu`, `gdn_*.cu`, `ple_*.cu`, `mtp_*.cu`, `rows.cu`,
+    `logit_stats.cu`, `attn_prep.cu`, `attn_combine.cu`) index by their macros and the control block (`n`, `pos`,
+    `cur`, `ids`) as far as their head comments say. Each needs its own reading of its source before a footprint
+    can be stated: that work is not done.
+- **Functional contracts of the pure crates.** None is stated: these crates are proved safe only. `decode(encode(x))
   == x` depends on the vocabulary's contents (it holds only for a vocabulary with every byte's token), so it is a
   property of a pack, which `//tokenizer:tokenizer_test` tests against the release's tokenizer, and not one that a
   proof of the code can give.
@@ -157,7 +198,8 @@ call through such a pointer: it has no generated proof, and a program that uses 
 On a Linux box with the Rattle compiler built (`PLAN.md`, "Build and test on a box"):
 
 ```sh
-bazel build //quants //json //sys //gguf //tokenizer //chat //http //cuda //kernels //vision //tests/fixtures:all
+bazel build //quants //json //sys //gguf //tokenizer //chat //http //cuda //kernels //vision //model //state \
+    //server //packs //agent //tests/fixtures:all
 bazel build //tokenizer:tokenizer_test //chat:chat_test //kernels:kernels_test
 ```
 
