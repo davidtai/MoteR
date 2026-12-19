@@ -20,10 +20,15 @@ $moter "$model" --no-agent --port $port --ctx $ctx >/tmp/moter-api-test.log 2>&1
 main=$!
 # A second server without the MTP head, on the next port: what its drafts must not change.
 $moter "$model" --no-agent --port $((port + 1)) --ctx $ctx --no-mtp >/tmp/moter-api-test-plain.log 2>&1 &
-trap "kill $main $!" EXIT
+plain=$!
+trap "kill $main $plain 2>/dev/null" EXIT
 curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$port/health"
 curl -s --retry 120 --retry-delay 1 --retry-connrefused -o /dev/null "http://127.0.0.1:$((port + 1))/health"
 python3 -I tests/api.py $port $ctx /tmp/moter-api-test.log
+
+# Both servers end, and give back the card's memory, before the agent loads its own engine: three don't fit.
+kill $main $plain
+wait $main $plain || true
 
 # The agent: a task that takes each of its tools.
 dir=$(mktemp -d)
