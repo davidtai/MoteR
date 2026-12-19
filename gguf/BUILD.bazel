@@ -4,7 +4,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library")
 # it: //tokenizer's oracle test and, later, `moter selftest` and the CUDA real-tensor test read real packs through it.
 rattle_library(
     name = "gguf",
-    proved = False,
     deps = [
         "//quants",
         "//sys",

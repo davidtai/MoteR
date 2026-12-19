@@ -3,7 +3,6 @@ load("@rattle//bazel:rules.bzl", "rattle_library", "rattle_test")
 # The Qwen4 tokenizer (mote's src/tokenizer.zig and src/unicode_tables.zig).
 rattle_library(
     name = "tokenizer",
-    proved = False,
     test_deps = ["//tests/fixtures:oracle_texts"],
     deps = [
         "//gguf",
@@ -16,10 +15,10 @@ rattle_library(
 # The harness is a binary above //sys's imports, so it names `cc_deps` too.
 rattle_test(
     name = "tokenizer_test",
+    axioms = ["sys"],
     size = "medium",
     args = ["600"],
     cc_deps = [],
     crate = ":tokenizer",
-    proved = False,
     tags = ["manual"],
 )

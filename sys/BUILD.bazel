@@ -1,9 +1,18 @@
 load("@rattle//bazel:rules.bzl", "rattle_library")
+load("@rules_cc//cc:cc_library.bzl", "cc_library")
 
-# libc calls that Rattle's std lacks, through `unsafe extern "C"`. An empty `cc_deps` is enough for libc.
+# The C that some imports need: a mapping's bytes, statvfs of a path, posix_spawn's vectors (c/sys.c). libc's own
+# functions are linked with it.
+cc_library(
+    name = "sys_c",  # not "c": its libc.a would hide libc's own -lc
+    srcs = ["c/sys.c"],
+)
+
+# libc calls that Rattle's std lacks. Every import is in src/c.rt with its contract, which is an axiom of each
+# program above this crate (TRUST.md). `library` (dlopen and dlsym, for //cuda) is unproved: see its head comment.
 rattle_library(
     name = "sys",
-    cc_deps = [],
-    proved = False,
+    cc_deps = [":sys_c"],
+    unproved = ["library"],
     deps = ["@rattle//library/std"],
 )

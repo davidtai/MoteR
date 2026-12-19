@@ -1,0 +1,68 @@
+//! Every foreign function that //sys calls, with its contract. A contract here is an axiom: no proof checks it, and
+//! each program above //sys takes it as given (TRUST.md lists them). Each one says as little as it can.
+//!
+//! - libc's own functions take only numbers, references and slices, so the logic knows which memory each may
+//!   touch: what its references and slices lend, for the call's length only.
+//! - The `moter_*` functions are in `sys/c/sys.c`. They do what needs C's pointers (a mapping's bytes, a path with a
+//!   zero byte after it, posix_spawn's vectors) and check their own arguments.
+//! - A function with no `requires` is `safe`: the axiom is that any arguments that Rattle can pass are safe.
+
+#![dialect(Rust)]
+
+use std::ffi::{c_int, c_ulong};
+
+use crate::terminal::{Termios, WinSize};
+use crate::{Bytes, Mapping, PollFd};
+
+unsafe extern "C" {
+    /// A private, read-only mapping of the first `len` bytes of `fd` at an address that Linux picks, or 0. It
+    /// changes no memory that Rattle can see.
+    pub(crate) safe fn moter_map(fd: c_int, len: usize) -> usize;
+
+    /// The bytes of `m`, which `moter_map` made and `moter_unmap` hasn't unmapped. They stay as they are while `m`
+    /// is lent, since the pages are read-only and private. The axiom is true of every call because only
+    /// `Mapping::read_only` makes a `Mapping`, from a start that `moter_map` gave, and only its drop unmaps it.
+    pub(crate) safe fn moter_view(m: &Mapping) -> Bytes<'_>;
+
+    /// Unmaps `m`. Called once, by `Mapping`'s drop, after which nothing can lend `m`.
+    pub(crate) safe fn moter_unmap(m: &Mapping);
+
+    /// `statvfs` of the path `path` (C adds the zero byte): 0 and the free bytes in `bytes`, or -1.
+    pub(crate) safe fn moter_free_bytes(path: &[u8], bytes: &mut u64) -> c_int;
+
+    /// `posix_spawn` of `path` with the strings of `args` and `env`, each ended by a zero byte. With `out` >= 0 the
+    /// child has a process group of its own, /dev/null for its input and `out` for its output and errors. 0 and the
+    /// pid in `pid` if it started.
+    pub(crate) safe fn moter_spawn(path: &[u8], args: &[u8], env: &[u8], out: c_int, pid: &mut c_int) -> c_int;
+
+    /// One `read` into `buf`, which C's `read(fd, buf, count)` takes as a slice: its address and its length.
+    pub(crate) safe fn read(fd: c_int, buf: &mut [u8]) -> isize;
+
+    /// One `write` of `bytes`.
+    pub(crate) safe fn write(fd: c_int, bytes: &[u8]) -> isize;
+
+    /// `poll` of the one `struct pollfd` that `fds` lends: `count` has to say so.
+    pub(crate) fn poll(fds: &mut PollFd, count: u64, timeout: c_int) -> c_int
+        requires { count ≡ 1 };
+
+    pub(crate) safe fn isatty(fd: c_int) -> c_int;
+
+    pub(crate) safe fn tcgetattr(fd: c_int, t: &mut Termios) -> c_int;
+
+    pub(crate) safe fn tcsetattr(fd: c_int, when: c_int, t: &Termios) -> c_int;
+
+    /// `ioctl` is variadic: declared once for `TIOCGWINSZ` (0x5413), which writes one `struct winsize`.
+    #[link_name = "ioctl"]
+    pub(crate) fn ioctl_winsize(fd: c_int, request: c_ulong, size: &mut WinSize) -> c_int
+        requires { request ≡ 21523 };
+
+    pub(crate) safe fn waitpid(pid: c_int, status: &mut c_int, options: c_int) -> c_int;
+
+    /// Only `SIGKILL`, which is one of the signals that the threat model lets a process receive.
+    pub(crate) fn kill(pid: c_int, signal: c_int) -> c_int
+        requires { signal ≡ pos 9 };
+
+    /// Ends the process at once: no handler of C's or Rattle's runs.
+    #[unconfined]
+    pub(crate) safe fn _exit(status: c_int) -> !;
+}
